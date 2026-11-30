@@ -3,7 +3,7 @@ title: kafka
 published: 2026-10-09T23:11:23+08:00
 description: 学习kafka的架构原理，用途,维护，以及为什么kafka4.x放弃zookeeper
 image: './images/a37.avif'
-tags: [中间件]
+tags: [中间件,消息队列]
 category: '计算机技术'
 draft: false
 lang: '中文'
