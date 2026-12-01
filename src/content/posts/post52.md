@@ -1,6 +1,6 @@
 ---
 title: 云原生综合项目实践
-published: 2026-11-25T20:11:23+08:00
+published: 2026-12-02T20:11:23+08:00
 description: 将大部分常用的云原生技术栈集为一体进行项目实践并记录实践中的一些重点和细节
 image: './images/a52.avif'
 tags: [项目实践]
@@ -8,7 +8,6 @@ category: '计算机技术'
 draft: false
 lang: '中文'
 ---
-
 
 
 ## 草稿
