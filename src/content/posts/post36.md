@@ -2,7 +2,7 @@
 title: 初识JuiceFS
 published: 2026-10-07T23:11:23+08:00
 description: 从对象存储的局限出发，拆解 JuiceFS 的三组件架构、Chunk/Slice/Block 三级拆分、读写链路、元数据设计与引擎选型
-image: './images/a36.jpg'
+image: './images/a36.avif'
 tags: [分布式存储,JuiceFS,对象存储]
 category: '计算机技术'
 draft: false
