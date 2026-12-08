@@ -400,7 +400,7 @@ calico 的 BGP 模式是自建机房的性能王者，但云上基本用不了�
 - 可观测：Hubble 提供实时流量、策略裁决和 metrics；
 - 服务网格：Cilium Service Mesh 可选，不一定非要上 Istio。
 
-**和传统 CNI 的根本区别**：传统 CNI 用内核现成的网桥、路由、iptables 拼装转发逻辑；Cilium 用 eBPF 程序挂到网络栈钩子上执行转发和策略，规则存在 BPF Map 里，查找是 O(1)。代价是内核要求（高级特性要 5.x），以及一套新的心智模型。官方定义和最新能力以 [Cilium 官方文档](https://docs.cilium.io/) 为准。
+**和传统 CNI 的根本区别**：传统 CNI 用内核现成的网桥、路由、iptables 拼装转发逻辑；Cilium 用 eBPF 程序挂到网络栈钩子上执行转发和策略，规则存在 BPF Map 里，查找是 O(1)。以及一套新的心智模型。官方定义和最新能力以 [Cilium 官方文档](https://docs.cilium.io/) 为准。
 
 #### eBPF 是什么
 
@@ -533,20 +533,6 @@ kube-proxy 和 CNI 是两个独立层次：把 calico 换成 flannel VXLAN，IPV
 
 工作模型是**监听器 + 转发规则**：一个 CLB 实例挂一个 VIP，按协议 / 端口切监听器（TCP / UDP 做四层转发，HTTP / HTTPS 做七层路由），监听器里配转发规则（按域名、路径分发）和后端服务器组，健康检查负责把坏后端摘除、恢复后加回。
 
-| | 公网 CLB | 私网 CLB |
-| --- | --- | --- |
-| 地址 | 系统自带固定公网 IP（与实例强绑定，不是 EIP），互联网可直达 | 只有 vSwitch 网段内的私网 IP，不绑 EIP |
-| 谁能访问 | 任何公网客户端（必须靠安全组收口） | 只有 VPC 内网客户端 |
-| 计费 | 公网带宽 / 流量费 + 实例费 | 只有实例费，无公网流量费 |
-| 典型场景 | 对外业务入口、开放 API | 内网分层、apiserver、管理面 |
-
-**绑 EIP 与不绑 EIP 的场景**：
-
-- 要对公网提供服务（官网、开放平台、第三方回调）→ 公网 CLB，系统自带固定公网 IP，DNS 解析到它即可；或者私网 CLB 绑 EIP——EIP 可换绑、可进共享带宽，阿里云文档更推荐这种；
-- 只给 VPC 内部消费（内网微服务分层、管理后台、集群控制面）→ 私网 CLB，不绑 EIP，地址只在 VPC 路由里可达，天然不出公网，暴露面最小、也没有公网流量费；
-- 底线是**能私网就私网**：必须上公网的，CLB 安全组只放行已知来源，绝不全网段开放；
-- EIP 可以换绑，但换绑瞬间入口地址就变了，DNS 未刷新期间连接会丢——公网入口的 EIP 一旦对外承诺就当资产管理，变更走流程。
-
 集群里会遇到两类 CLB，职责完全不同：
 
 | | apiserver CLB | 业务 CLB |
@@ -574,15 +560,6 @@ kubelet / kubectl / CI-CD（VPC 内直连，或本地经 VPN / 专线进来）
   → 托管 apiserver 节点
 回包原路返回；某台 apiserver 挂掉 → 健康检查摘除 → 自动摊到剩下的，客户端无感知
 ```
-**运维怎么够到这个内网 VIP**：apiserver CLB 只在 VPC 内可达，办公网里直接 `kubectl` 必然超时——所有手段的本质都是**把人"送进 VPC"**（先路由可达、再安全组放行），apiserver 本身从头到尾只监听内网：
-
-| 手段 | 原理 | 适用 |
-| --- | --- | --- |
-| VPN 网关 | 笔记本 / 办公网设备与云端 VPN 网关建加密隧道：IPsec 是两端子网协商互通，办公网拿到去 VPC 网段的路由；SSL VPN 是拨号后给笔记本分一个 VPC 内 IP 并下发路由——之后连私网 VIP 就和在机房里一样 | 个人临时访问、办公网常态访问 |
-| 堡垒机（跳板机） | VPC 里放一台办公网可 SSH 的 ECS：先登堡垒机，再从它内网跑 kubectl；或本机 kubectl 用 SSH 端口转发，把私网 VIP 转到本地 `localhost`。两段连接——人 → 堡垒机走公网 / 专线，堡垒机 → apiserver 全程内网 | 要账号托管、命令审计、会话录像的团队 |
-| 专线 / CEN | 公司 IDC 拉物理专线接入 VPC，路由直接打通，不经公网、不建隧道 | 数据中心常态互通，延迟低、稳定 |
-
-配套两件事：kubeconfig 的 `server` 写私网 VIP（或 PrivateZone 内网域名，公网根本解析不到）；apiserver CLB 安全组只放行堡垒机网段、VPN 分配网段、CI/CD 出口 IP。**VPN / 专线解决"路由到得了"，安全组解决"放不放行"，两样凑齐 kubectl 才通**——排查"kubectl 连不上"就按这两段走，先 `ping / curl` 验证网络可达，再看安全组。
 
 业务 CLB（数据面；公网 CLB + kube-proxy 模式）：
 
@@ -597,19 +574,11 @@ kubelet / kubectl / CI-CD（VPC 内直连，或本地经 VPN / 专线进来）
 
 链路长，排障按段切：DNS 解析对不对 → CLB 健康检查和安全组 → NodePort 通不通 → Service Endpoints 里有没有 Pod。
 
-**入站用 CLB、出站用 NAT 网关**是云上标准分工，方向相反、各解各的问题，但公网身份都来自公网地址：入站是"公网 CLB 的固定公网 IP（或私网 CLB 绑的 EIP），让外网稳定找到你"，出站是"NAT 网关绑 EIP，让一堆内网地址共享一个可白名单的公网出口"；私网 CLB 不绑 EIP 的场景管的是第三类流量——根本不该出公网的内网流量，全程留在 VPC 里。托管集群的 apiserver CLB 默认私网不绑 EIP，即便开了公网访问，也只应放行运维网段和 CI/CD 出口 IP，公网全开等于把集群管理面暴露出去。
-
 **externalTrafficPolicy** 是云上最容易踩的坑：
 
 - `Cluster`（默认）：流量到任意节点都能转发到后端，但跨节点转发时会做 SNAT，**后端通常看不到真实客户端 IP**，且多一跳；
 - `Local`：只转发给本节点 Pod，保留源 IP，但节点间负载可能不均，且需要健康检查配合；
 - 需要真实源 IP（风控、审计、白名单）就选 `Local`，同时让 LB 的健康检查指向节点端口。
-
-其他云上约束：
-
-- LB 后端数量、监听端口数有配额，Service 数量多时优先收敛到 Ingress；
-- 跨 AZ 的 LB 流量可能产生跨 AZ 流量费，入口层尽量同 AZ 或确认 LB 的跨 AZ 行为；
-- 云 LB 健康检查失败先看安全组是否放行健康检查网段，再看 `targetPort` 和 readiness。
 
 ### ClusterIP 不能跨集群
 
@@ -870,9 +839,6 @@ spec:
 | `policyTypes` 省略 | Egress 没被限制住 | 不写 `policyTypes` 时，只有出现 `egress` 规则才启用 Egress；要"默认拒绝出站"必须显式写 `policyTypes: [Egress]` 且不给规则 |
 | 来源 IP 对不上 | `ipBlock` 规则匹配不到 | NodePort / LB 默认 `externalTrafficPolicy: Cluster`，源地址被 SNAT 成节点 IP；改 `Local` 才保留真实源 IP |
 | kubelet 探针被误杀 | Pod 一直 NotReady，事件里 probe 超时 | 探针从节点 IP 发起，部分 CNI 的 default-deny 会挡住；视实现决定是否放行节点 CIDR |
-| hostNetwork Pod 绕过策略 | 宿主机网络的 Pod 行为异常 | 官方标注 hostNetwork 连接的行为未定义（常按节点流量处理）；host 侧要靠 CNI 的 host firewall 能力 |
-
-一句话总结：**白名单、被选中才受限、策略叠加取并集；落地先 default-deny 兜底，再按标签逐条开口子。**
 
 ### Cilium 的扩展
 

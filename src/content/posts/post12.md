@@ -209,7 +209,193 @@ docker run -p 8888:80 -d -v /test:/aaa --name test centos:7 tail -f /dev/null
 - **数据卷挂载**：仅针对 `UpperDir` 中的部分关键数据做持久化，不导出整体文件系统。
 因此，commit 适合"定制镜像"，挂载卷适合"持久化数据"，二者不可互相替代。更高效的定制镜像方式是用 **Dockerfile** 编写构建流程，而非手动 commit 这种"笨方法"（下载基础镜像 → 安装修改 → commit）
 
-### 容器内网络
+## 镜像与容器：镜像里到底有什么
+
+### 镜像的四个组成部分
+
+**一个镜像不是一个大文件，而是一组按内容寻址的blob + 两个 JSON**：
+
+| 组成 | 内容 | 作用 |
+| --- | --- | --- |
+| layer（层） | 每层一个 tar（通常 gzip/zstd 压缩），保存**相对上一层**的文件增删改（删除用 whiteout 记录） | 真正承载文件系统 |
+| image config | JSON：`Env` / `Cmd` / `Entrypoint` / `WorkingDir` / `ExposedPorts` / `User` / `Labels`，以及 `rootfs.diff_ids`（每层**未压缩**内容的 sha256，用于解压后校验） | 定义容器怎么启动 |
+| manifest | JSON：一个 config descriptor + layers 数组，每项含 `mediaType` / `digest` / `size` | 把 config 和各层绑成一个镜像 |
+| index（manifest list） | JSON：若干 manifest descriptor，每个带 `platform`（os / architecture / variant） | 多架构入口 |
+
+关键点：**layer 是差量，不是全量快照**。`FROM ubuntu` 那层是 ubuntu 的全套文件，后面 `apt install nginx` 那层只有新增和改动的文件。`docker history` 看到的每一行就是一层，层越多、层内文件越大，镜像越大。
+
+**多架构是怎么工作的**：`nginx:latest` 在 registry 里其实是一个 index，分别指向 amd64、arm64 等平台的 manifest。x86 节点和 M 系列 Mac 拉到的是不同的 manifest，但 tag 一样——这就是 `--platform` 参数会影响拉取结果的原因。
+
+### tag、ref、digest、annotation
+
+结论先行：**镜像的可信身份锚点是 digest，不是 tag。**
+
+| 概念 | 例子 | 本质 | 可变性 |
+| --- | --- | --- | --- |
+| tag | `nginx:1.27` | registry 里人类可读的名字 | **可变**，可被重新 push 覆盖 |
+| digest | `sha256:9b2f...` | 内容的 sha256 摘要（一般指 manifest digest） | 不可变，内容变则值变 |
+| ref | `harbor.corp.local/library/nginx:1.27@sha256:9b2f...` | 完整拉取地址：registry + repository + tag/digest | — |
+| annotation | `org.opencontainers.image.revision=abc123` | OCI 定义的元数据键值对 | 不影响层内容，但会改变承载它的 manifest/index 的 digest |
+
+- **tag 无内容约束**：`docker push` 同名 tag 直接覆盖，registry 不做校验，所以 "v1.2.3 被重新覆盖" 完全可能发生。`latest` 尤其危险，K8s 对 latest 默认 `imagePullPolicy: Always` 就是为了缓解这个问题，但不同节点在不同时间仍可能拉到不同内容。
+- **digest 内容派生**：manifest 中任一字节（任一层 digest、任一 config 字段、annotation）变化，manifest digest 全变。所以 **用 digest 部署 = 内容锁死**，这是生产环境唯一可靠的版本锁定方式。
+- **ref 的完整语法**：`[registry[:port]/]repository[:tag][@digest]`。tag 和 digest 可以并存（`nginx:1.27@sha256:...`），解析时 **digest 优先**，tag 只是给人看的。
+- **annotation**：OCI 规范约定的元数据，buildkit/buildx 会自动写入 `org.opencontainers.image.created`（构建时间）、`.source`（源码仓库）、`.revision`（git commit）、`.version` 等。生产用途是**溯源**：线上跑着的镜像能直接查到对应 commit，SBOM、签名验证、自动升级判断也都依赖这些元数据。
+
+```bash
+# 查看本地镜像的 digest（只有从 registry 拉下来或推上去过的才有 RepoDigests，本地 build 的为空）
+docker inspect nginx:1.27 --format '{{json .RepoDigests}}'
+# 查看多架构 index 里各平台的 manifest digest
+docker buildx imagetools inspect nginx:1.27
+```
+
+### OCI 是什么
+
+**OCI（Open Container Initiative）是一个标准化组织**，2015 年由 Docker 牵头成立、现隶属 Linux 基金会。它要解决的核心问题只有一个：**容器的镜像格式和运行时不能被某一家公司的实现绑死**。
+
+落地为三份规范：
+
+| 规范 | 定义了什么 | 典型实现 |
+| --- | --- | --- |
+| image-spec | 镜像格式：manifest / config / layer / index 的 schema 和 mediaType | docker build、buildkit、podman build、kaniko |
+| runtime-spec | 运行时行为：如何把 rootfs + `config.json` 变成一个运行中的容器 | runc、crun、youki |
+| distribution-spec | registry 的 HTTP API：`/v2/...` 的 pull / push / 发现接口 | Docker Registry、Harbor、ECR/GCR/ACR |
+
+意义直接体现在 Kubernetes 上：K8s 1.24 移除 dockershim 后直接对接 containerd，业务镜像完全不受影响，靠的是 image-spec；Harbor 和云厂商 registry 之间能自由搬运镜像，靠的是 distribution-spec；runc 能无缝替换成 crun，靠的是 runtime-spec。
+
+一个容易困惑的细节：Docker 早期用自己的 mediaType（`application/vnd.docker.distribution.manifest.v2+json`），OCI 是 `application/vnd.oci.image.manifest.v1+json`。现代 registry 两套都兼容，Docker 24+ 默认也开始产出 OCI 格式，所以现在两者基本可以混用。
+
+### OCI layout / oci-archive / docker-archive
+
+这三个是**把镜像从 registry 拿出来、变成离线文件**的不同格式，生产离线交付必用。
+
+| 格式 | 结构 | 特点 |
+| --- | --- | --- |
+| OCI image layout | 一个目录：`oci-layout` + `index.json` + `blobs/sha256/*` | 标准、保真，可容纳多 tag、多架构 |
+| **oci-archive** | 把上述目录打成单个 tar 包 | 同 layout 的全部优点，便于传输 |
+| docker-archive | `docker save` 的产物：`manifest.json` + `repositories` + 各层 `layer.tar` | 老格式，**只保留单平台**，index 和部分 annotation 丢失 |
+
+OCI layout 的磁盘结构：
+
+```text
+oci-layout                 # {"imageLayoutVersion": "1.0.0"}
+index.json                 # 入口：指向各 manifest（可多平台、多 tag）
+blobs/sha256/
+├── <manifest digest>      # manifest：layers + config 的指针
+├── <config digest>        # image config
+└── <layer digests>        # 各层 tar
+```
+
+生产离线场景（内网、边缘、隔离网）的标准操作：
+
+```bash
+# 外网侧：跨 registry 直接复制，不经过 docker daemon，--all 带走所有架构
+skopeo copy --all docker://registry.k8s.io/pause:3.10 oci-archive:pause-3.10.tar
+
+# 内网侧：导入自建 Harbor
+skopeo copy oci-archive:pause-3.10.tar docker://harbor.corp.local/library/pause:3.10
+```
+
+为什么不用 `docker save/load`：skopeo 不依赖 docker daemon（CI 里不用起 dockerd）、多架构保真、可以直接在两个 registry 之间搬运而不落地本地存储。`docker save` 出来的包拿进 K8s 还得走 `ctr images import`，而且多架构信息已经丢了。
+
+### 镜像与容器的关系
+
+文章前面讲了 upperdir 和持久化，但没有单独把这条关系点透，这里补上：
+
+**镜像是只读的静态模板，容器是镜像的一个运行实例，一对多（1:N）。**
+
+拆成公式：
+
+```text
+容器 = 镜像（若干只读层）+ 一个可写层 upperdir + 一组 namespace（视图隔离）+ cgroup（资源限制）+ 1 号进程（runc 启动）
+```
+
+| 维度 | 镜像 | 容器 |
+| --- | --- | --- |
+| 可变性 | 不可变，任何修改都产生新镜像（新 digest） | 可写层随时变，但只属于自己 |
+| 数量关系 | 1 个 | N 个（共享同一批只读层） |
+| 删除影响 | 只要还有引用，层数据不会被删 | 删除只销毁 upperdir 和运行时元数据，镜像层不动 |
+| 修改回写 | 不接收回写 | 容器内所有写入只落 upperdir |
+
+运行时实际发生的事（接前面 overlay2）：
+1. snapshotter 把镜像各层解压到 `.../<layerid>/diff/`，作为 lowerdir（同节点所有容器共享）；
+2. 新建空目录作为 upperdir + workdir；
+3. `mount -t overlay` 挂到 merged；
+4. runc 在这个视图里 `pivot_root`，启动 1 号进程。
+
+所以「容器里改了文件」= 写 upperdir，容器删除后 upperdir 消失，镜像层原样不动。想让修改固化，才需要 `docker commit`——也正是前面说的「笨方法」：它把整个 upperdir 原封不动变成新的一层，日志、缓存、临时文件全都会进镜像。
+
+还有个易错点：**同一个镜像起的多个容器之间不共享任何可写数据**。共享的只是下层只读文件，各自的 upperdir 完全独立——这就是为什么容器内不能存业务数据，上层容器一重建，upperdir 就没了。
+
+## 生产环境怎么拉镜像
+
+### 官方源和免费加速源为什么不能用
+
+**国外官方源**（`registry-1.docker.io`、`ghcr.io`、`quay.io`）：
+- 跨境链路抖动 + 限速，pull 几百 MB 到 GB 的镜像失败率高，拉取失败直接导致 Pod 起不来；
+- Docker Hub 有速率限制（匿名 100 次 / 6 小时），几百节点的滚动更新一次就能打爆；
+- 供应链上没有内部审批、扫描、签名环节，公网上什么东西都直接进生产。
+
+**国内免费加速源**：
+- **本质是 MITM 代理**：它能看、能改返回给你的镜像。镜像里任何一个二进制被替换，就是整条生产链的后门，而且你无法审计内容是否与上游一致；
+- 无 SLA：免费服务随时停（2024-2025 年已有一大批关停），节点就卡在拉取失败上；
+- 缓存不可控：可能返回旧 tag、缓存策略不透明、镜像被静默更新；
+- 无合规能力：没有拉取审计、没有权限粒度、没有漏洞扫描结果。
+
+结论很直接：**免费加速源只适合个人本地开发临时用，生产环境不能碰**。
+
+### 生产标准方案
+
+核心原则一句话：**集群只从一个「内部可信源」拉镜像，外部镜像统一经过同步链路进来。**
+
+**方案一：自建私有 Registry / Harbor 作为唯一可信源（最主流）**
+
+- 外网镜像进入内网：Harbor 的 **Proxy Cache**（按需回源、首次拉取时缓存上游内容）或 **Replication**（定时/手动把上游仓库同步过来）；
+- 业务镜像：CI 构建后直接 `push` 到 Harbor（build → scan → sign → push 是标准流水线）；
+- 集群只配置 Harbor 地址，通过 `imagePullSecrets` 拿只读凭证；
+- Harbor 上叠安全能力：项目级 RBAC、Trivy 扫描（高危阻断）、cosign/Notation 签名、tag 不可变规则、保留策略、拉取审计。
+
+```text
+公网 registry ──(proxy cache / replication)──> 内网 Harbor ──pull──> 集群节点
+CI ────────────(build / scan / sign / push)───> 内网 Harbor
+```
+
+**方案二：节点侧 registry mirror**
+
+不改业务 YAML 里的镜像名，节点把 `docker.io` 的请求重定向到内网缓存：
+
+- Docker daemon：`/etc/docker/daemon.json` 的 `"registry-mirrors": ["https://harbor.corp.local"]`；
+- containerd 2.x：`/etc/containerd/certs.d/docker.io/hosts.toml`
+
+```toml
+server = "https://harbor.corp.local/dockerhub-proxy"
+```
+
+所有 `docker.io/<repo>` 的拉取请求都重定向到 Harbor 的 proxy-cache 项目，命中直接返回，未命中由 Harbor 回源并缓存。注意 mirror 只解决「网络路径」问题，**安全仍然要落在 mirror 背后的私有仓库上**——mirror 指向一个免费加速源，等于什么都没解决。
+
+**方案三：云厂商 registry 的 VPC 内网 endpoint**
+
+- ACK 节点配 `registry-vpc.<region>.aliyuncs.com`、ECR 配 VPC Endpoint、GCR 走 Private Google Access；
+- 流量不出 VPC、不消耗公网带宽和 NAT，速度和稳定性最好；
+- 超大集群（1000+ 节点）滚动更新时还会叠 P2P 分发（Dragonfly、Nydus、stargz）削峰，避免同时回源把 registry 打挂。
+
+**方案四：完全隔离环境（内网 / 边缘 / 军工）**
+
+用前面的 oci-archive 离线导入，或者 `ctr -n k8s.io images import` / `nerdctl load`。
+
+### 拉取策略与安全细节
+
+这几个点在事故里出现频率很高：
+
+- **`imagePullPolicy`**：`IfNotPresent`（tag 固定时）或 `Always`；更彻底的做法是 **用 digest 部署**（`image: repo@sha256:...`），从根上避免 tag 漂移。
+- **`imagePullSecrets`**：Secret 类型 `kubernetes.io/dockerconfigjson`；多租户集群用 Kyverno/OPA 自动把 secret 复制到新 namespace，避免每个团队手工维护。
+- **`AlwaysPullImages` 准入**：开启后每次创建 Pod 都强制重新鉴权拉取，防止集群内任何 Pod 直接使用别人已拉下来的私有镜像（默认关闭）。
+- **镜像 GC**：kubelet 的 `imageGCHighThresholdPercent` / `imageGCLowThresholdPercent`（默认 85/80），镜像层多、磁盘小的节点容易触发 ImageGCFailed 甚至磁盘压力驱逐。
+- **签名校验**：cosign + Kyverno `verifyImages`（或 Connaisseur）在准入阶段验证镜像签名，配合 Harbor 的签名策略实现「未签名镜像无法部署」。
+
+一个真实的事故模式：用 tag `v1.2.3` 部署，之后重新覆盖 push，滚动更新时部分节点因 `IfNotPresent` 命中旧缓存 → 同一个 Deployment 的不同 Pod 跑着不同代码，排查时看到的版本号还都一样，极难定位。**解法只有两条：tag 不可变 + 生产用 digest 部署。**
+
+## 容器内网络
 本质：四种模式 = 容器网络命名空间与宿主机网络栈的不同组合方式。
 #### None模式
 - 容器拥有独立网络命名空间，但**只有回环接口 `lo`**，无 eth0、无 IP。
