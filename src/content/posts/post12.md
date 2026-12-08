@@ -1,14 +1,13 @@
 ---
-title: 初步认识虚拟化技术
+title: 虚拟化技术和镜像
 published: 2026-08-06T20:00:21+08:00
-description: '了解docker的基本原理和使用方法'
+description: 初步学习虚拟化技术和镜像相关知识
 image: './images/a12.avif'
-tags: [docker,虚拟化]
+tags: [镜像，容器]
 category: '计算机技术'
 draft: false
 lang: '中文'
 ---
-
 
 
 ## 前置
@@ -195,105 +194,15 @@ int main()
 → 结果再通过 /dev/fuse 传回内核（上下文切换：用户态→内核）  
 → 内核返回给容器进程  
 
-## docker
-### 常用命令（不重要，基本现在都用k8s了）
-#### docker及其容器的信息查看
-```bash
-#-d 代表后台运行容器进程，sleep 10000是容器启动后的第一个进程，这个进程必须一直存在且要是前台进程，不能过一会容器就退出了。此外，这个命令必须存在于你指定的镜像里面。如果你自己不指定命令，那么就按照镜像配置中CMD的命令
-docker run -d --name test centos:7 sleep 10000
-#查看所有容器，包括关闭的 
-docker container ls -a
-#查看所有镜像
-docker images
-#查看test容器详细信息
-docker inspect test
-#查看容器日志
-docker logs test
-#查看容器的资源占用情况
-docker container stats（可指定或不指定名字）
-#查看容器的进程信息
-docker container top （可指定或不指定名字）
-#查看当前系统/进程所使用的各种 Linux 命名空间信息
-lsns
-#查看 Docker 引擎（守护进程）的整体运行状态和配置信息
-docker info
-#docker守护进程的配置文件，里面主要包含了镜像源加速列表，docker数据目录存储位置,容器默认dns等等
-/etc/docker/daemon.json
-#查看某个进程所属的名称空间
-/proc/[pid]/ns
-
-```
-#### pull与push
-完整镜像地址格式：镜像仓库网址/项目名/镜像名:标签  
-地址示例：  
-官方镜像：docker.io/library/nginx:(版本)   
-个人镜像：docker.io/phx3334(账号名)/nginx:(版本)    
-```bash
-#从官方仓库拉取可省略网址docker.io
-docker pull docker.io/library/nginx:1.18
-#删除本地镜像,必须先停止容器再删除镜像
-docker image rm -f <镜像名>:<标签>或 <ID>
-#推送前必须先对本地镜像打标签，使其符合目标仓库地址格式。
-docker tag <本地镜像名>:<标签> <目标完整地址>
-docker tag nginx:1.18 docker.io/phx3334/nginx:v1.0
-#推送
-docker push docker.io/phx3334/nginx:v1.0
-
-登录：docker login -u <用户> -p <密码> <仓库地址>
-登出：docker logout
-```
-#### save和load
-```bash
-#导出的 tar 包可通过 U 盘物理拷贝，或在网络互通但无仓库的情况下通过 SCP 命令传输。
-docker save <镜像名>:<标签>  <文件名.tar>
-#加载镜像
-docker load -i <文件名.tar>
-```
-#### 进入容器
-```bash
-#采取交互式模式进入容器并运行sh进程
-docker exec -it test sh
-
-#获取容器主进程PID
-docker inspect --format '{{.State.Pid}}' <container_name>
-#-t指定目标进程 PID,-n：指定进入网络命名空间（也可结合其他参数进入不同命名空间）
-nsenter -t <PID> -n netstat -an
-```
-#### 文件复制
-```bash
-#将宿主机文件复制到容器
-docker cp <宿主机文件路径> <容器名>:<容器内路径>
-#将容器文件复制到宿主机
-docker cp <容器名>:<容器内路径> <宿主机文件路径>
-```
-
-### dokcer数据迁移
-#### 前置
-Docker默认数据目录位于 /var/lib/docker：   
-- 本地镜像：无论是从仓库拉取还是通过压缩包导入，所有本地镜像均存储于此。
-- 容器新增数据：若容器未关联外部存储卷，其在运行过程中产生的新增数据（写入容器层 upper dir）默认也存储在该目录下。
-#### 为什么需要数据迁移
-- 迁移触发场景：随着本地镜像增多或容器运行产生大量数据，数据目录所在磁盘空间即将耗尽，且该磁盘无法扩容。  
-- 根本原因：初始安装docker时未做好存储规划。
-##### 正确规划建议：
-- 初始配置：为docker数据目录分配足够大的磁盘，并建议使用逻辑卷管理 (LVM) 以便后期扩容。
-- 容器配置：对于产生大量数据的容器，应将其特定路径挂载到外部存储卷，避免数据写入默认数据目录。
-#### 数据迁移操作
-`1`先停止容器`docker container stop <container_name>`，再停止docker`systemctl stop docker`  
-`2`新增一块大磁盘，建议采取LVM配置（支持动态扩容），磁盘经过格式化，分区等处理后，通过 blkid 获取UUID，编辑 /etc/fstab 添加挂载信息  
-`3`使用`cp -a /var/lib/docker /data/docker `将旧数据完整拷贝至新目录。  
-`4`编辑 `/etc/docker/daemon.json`,指向新目录："data-root": "/data/docker"  
-`5`最后重启docker和容器，执行 `docker info | grep "Root Dir"`，确认路径已变更为 /data/docker.通过 docker inspect 或查看文件系统挂载情况，确认镜像层和容器层数据已位于新目录下。若没有则手动umount.  
- 
-### 数据卷挂载和docker commit
-#### 数据卷挂载
+## 数据卷挂载和docker commit
+### 数据卷挂载
 容器启动后产生的新数据写在 Overlay2 的 `UpperDir`（可写层），该层随容器销毁而被清除。为持久化关键数据，需把宿主机目录（或 Docker 管理卷）关联到容器内的某个路径——容器向该路径写入的数据**直接落到宿主机**，容器删除后数据依然保留。    
 **Bind Mount（宿主机目录映射）**：`-v /宿主机目录:/容器内目录`，两边共享同一存储空间。容器内对该目录的读写直接作用于宿主机目录，容器销毁后宿主机目录及数据仍在，重启容器重新关联即可恢复。
 > 背景补充：Docker 诞生早于 Kubernetes，自带完备的挂载卷能力；但 K8S 作为容器编排平台提供了重叠的存储管理模块，生产中多以 K8S 方式管理存储，Docker 原生挂载卷操作了解即可，基础命令仍需掌握。
 ```bash
 docker run -p 8888:80 -d -v /test:/aaa --name test centos:7 tail -f /dev/null
 ```
-#### docker commit
+### docker commit
 `docker commit` 将**正在运行的容器整个 rootfs**（初始镜像的 `LowerDir` + 修改后的 `UpperDir`）导出为一个新镜像，用于把"装好软件/改好配置"的容器固化成定制镜像。
 它与数据卷挂载的目的不同：  
 - **docker commit**：导出整个文件系统状态，包含不必要的初始镜像内容，无法只保存部分关键数据。
