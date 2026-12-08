@@ -486,8 +486,6 @@ http:
  
 ```
 
-请求根本不会被转发到后端，网关直接回一个"302 请去新地址"，客户端自己再发一次。**典型场景**：① HTTP 强跳 HTTPS（`http://` 请求 302/301 到 `https://`，安全基线操作）；② 域名迁移（`old.example.com` 全量 301 到新域名，配 `httpCode: 301` 把搜索引擎权重带走）；③ 接口路径升级后兼容旧路径。
-
 **rewrite：客户端无感地改"转发目标"**：
 
 ```yaml
@@ -502,7 +500,7 @@ http:
 
 浏览器地址栏**不变**，改写只发生在网关/Sidecar 内部转发时。**典型场景**：① 对外统一域名、内部各服务认自己的路径——多个业务共用一个入口靠前缀区分（`/bookinfo/*` 剥前缀给 productpage、`/shop/*` 剥给 shop 服务），后端代码完全不用改；② 把对外路径映射成后端真实路径，隐藏内部实现。
 
-一句话对比：**redirect = "客户端自己去新地址"（地址栏变、两次请求）；rewrite = "我帮你改好了再转发"（地址栏不变、一次完成）**。生产高频坑：redirect 不能与 route 共存（同一规则里写了会校验报错）；rewrite 必须与 route 配套出现——先改写再路由，两步在一条规则里完成。
+一句话对比：**redirect = "客户端自己去新地址"（地址栏变、两次请求）；rewrite = "我帮你改好了再转发"（地址栏不变、一次完成）**。
 
 ### 超时与重试：控制失败的传播速度
 
@@ -525,11 +523,8 @@ spec:
       retryOn: connect-failure,refused-stream,unavailable,cancelled
 ```
 
-三个必须想清楚的点：
 
-- **timeout 是总预算，不是单次超时**：预算耗尽的瞬间整个调用终止，重试不会突破 `timeout`。所以 `attempts × perTryTimeout` 必须装得进 `timeout`（3 × 500ms = 1.5s < 2s），否则后面的重试轮次永远轮不到，`attempts` 形同虚设。
-- **重试会放大故障**：下游处理能力跟不上时，每次超时重试都等于向它多砸一轮流量，形成"越慢越重试、越重试越慢"的正反馈（与前文熔断一节的队列雪崩同源）。所以 attempts 要克制（1~3 次），并配 DestinationRule 的 `connectionPool` 限制重试排队——重试风暴的最后防线。
-- **retryOn 决定"什么样的失败值得再试"**：`connect-failure`（连接没建立）、`refused-stream`、`unavailable` 这类**没打到后端业务逻辑**的错误可以放心重试；默认**不含 5xx**——业务返回 500 说明请求已被处理过，POST 下单这类非幂等接口跟着重试就是重复扣款，确要重试需显式加 `retriable-status-codes` + `retriableStatusCodes` 并确认接口幂等。
+ **retryOn 决定"什么样的失败值得再试"**：`connect-failure`（连接没建立）、`refused-stream`、`unavailable` 这类**没打到后端业务逻辑**的错误可以放心重试；默认**不含 5xx**——业务返回 500 说明请求已被处理过，POST 下单这类非幂等接口跟着重试就是重复扣款。
 
 生产默认建议：**超时必须显式设**——不设就没有全链路的时间约束，慢下游会长期占住调用方的连接与并发；重试 attempts ≤ 3、perTryTimeout 明确给出。配完用后文的故障注入实测一遍：延迟注入到 5s，确认调用方在 2s 干净超时、按预期重试、没有拖垮整条链路。
 
@@ -565,8 +560,6 @@ spec:
 | **LEAST_REQUEST 最小请求** | 随机挑两个实例，比活跃请求数，发给少的那个 | **无脑选它**：应对快慢实例混合最稳 |
 | PASSTHROUGH 直通 | 不负载均衡，直连调用方请求的原始 IP | 特殊场景才用，了解即可 |
 | UNSPECIFIED | 留空，让 Istio 挑默认值 | 建议**显式指定**，别把行为交给版本升级 |
-
-验证：`istioctl proxy-config cluster <pod> | grep reviews` 能看到每个 subset 的 cluster 用的负载均衡策略；Kiali 的 Istio Config 页面直接可视化 DR 配置。生产建议：**没有特殊诉求就保持 LEAST_REQUEST 不动**——它对"有的实例慢、有的请求重"的普遍现实最有韧性，其余算法只在确有理由时才改。
 
 **Istio 七层和 kube-proxy 四层的负载均衡**
 
@@ -621,71 +614,6 @@ spec:
 **摘除不健康实例的好处。** 没有 outlierDetection 时，Pod 没死就一直接流量，哪怕它已经连续 5xx：健康实例要替它背锅，上游还在把重试往它身上砸。摘除后：**故障被隔离在一个实例**，其余实例继续正常服务；上游的重试落到健康实例上、成功率恢复；到 `baseEjectionTime` 结束再试探性放回——恢复了就回归，没恢复就再摘，形成自愈闭环。`maxEjectionPercent: 50` 是最后的保险：极端情况下最多只摘一半，避免"全摘光 = 服务直接 0 可用"。
 
 关键认知：**业务代码一行熔断逻辑都不用写**。对比传统做法，Istio 把熔断下沉到了 Sidecar——配置在 DR 上，对业务完全透明。验证：`istioctl proxy-config cluster <pod>` 看 cluster 配置里的 outlierDetection 段，或故意 kill 掉一个副本观察 `istioctl proxy-config endpoint` 里它被摘出的过程。
-
-### 故障注入：主动制造故障测韧性
-
-前面所有能力都在"防故障"，故障注入反过来——**主动往链路里塞故障，测试系统扛不扛得住**。它的目的不是破坏，是**提前暴露**：A 调 B、B 调 C，如果 C 突然变慢或挂掉，上游会怎样？与其等生产半夜炸了才知道，不如在可控条件下主动演练一遍——这也是混沌工程的入门实践。
-
-**两种故障类型**：
-
-| 类型 | 行为 | 模拟什么 | 暴露什么问题 |
-| ---- | ---- | ---- | ---- |
-| **delay 注入延迟** | 请求卡住 N 秒再放行 | 网络抖动、下游变慢、DB 慢查询 | 上游超时设置合理吗？会不会被拖死？重试风暴吗？ |
-| **abort 注入中断** | 直接返回指定错误码（如 503） | 服务完全不可用 | 上游降级逻辑有没有？错误处理会不会雪崩？ |
-
-**配置位置**：故障注入写在**被调用服务的 VirtualService** 里（注意和熔断相反——熔断配在调用方视角的 DR 上，故障注入配在被调方的 VS 上，因为故障模拟的就是这个服务自身的表现）。但有一个排障时容易懵的细节：**配置在被调方的 VS 上，实际注入却发生在调用方的 Sidecar 上**——所有调用 details 的 Sidecar 评估这条路由时会各自执行 fault，而不是 details 自己的 Pod"变慢"。所以注入后去 details 的日志里找不到那 5 秒延迟，去调用方 Sidecar 的日志才能对上：
-
-```yaml
-apiVersion: networking.istio.io/v1
-kind: VirtualService
-metadata:
-  name: details-fault
-spec:
-  hosts: [details]
-  http:
-  - fault:                              # 与 route 平级：先注入故障（delay 后仍按 route 转发；abort 直接返回错误）
-      delay:
-        percentage: { value: 100 }      # 100% 的请求注入（50 就是一半请求）
-        fixedDelay: 5s                  # 延迟 5 秒
-    route:                              # 兜底路由仍在：注入延迟后正常转发
-    - destination: { host: details, port: { number: 9080 } }
-```
-
-**实操验证一条龙**（延续 Bookinfo 环境）：
-
-```bash
-# 1. 建一个测试 Pod 模拟调用方
-kubectl create deploy -n bookinfo debug-tools \
-  --image=registry.cn-beijing.aliyuncs.com/dotbalo/debug-tools -- sleep 36000
-
-# 2. 注入前测基线：响应约 0.02s
-kubectl exec -ti deploy/debug-tools -n bookinfo -- curl -o /dev/null -s -w 'total: %{time_total}s\n' details:9080
-
-# 3. 应用上面的延迟故障 VS 后再测：约 5.19s —— 注入生效
-kubectl exec -ti deploy/debug-tools -n bookinfo -- curl -o /dev/null -s -w 'total: %{time_total}s\n' details:9080
-
-# 4. 测完删掉故障配置，恢复正常
-kubectl delete vs details-fault -n bookinfo
-```
-
-**延迟注入的实战推演**：如果 productpage 调 details 的超时设的是 2s，而 details 被注入了 5s 延迟——productpage 必然超时报错，页面缺一块或整体变慢。这一刻你就**提前看到了生产事故的形状**：超时设短了导致连锁失败？还是根本没配超时导致线程堆积？修完再演练，直到链路在 5s 延迟下依然优雅降级。
-
-**中断注入的示例**（换 fault 类型即可）：
-
-```yaml
-  - fault:
-      abort:
-        percentage: { value: 50 }       # 50% 的请求直接失败
-        httpStatus: 503                 # 返回 503，模拟服务不可用
-    route:
-    - destination: { host: details, port: { number: 9080 } }
-```
-
-三个生产要点：
-
-- **percentage 必须配**：上例写 100 只是为了测试环境里效果直观；生产演练永远别写 100——按 10%/20% 起步，只影响一小部分流量，可控观察；
-- **故障注入对"谁能触发"没身份区分**：配了就对所有命中该 VS 的流量生效，所以**只在测试环境玩**，或配合 header 匹配限定特定测试用户；
-- **测完即删**：故障配置残留是最经典的"生产灵异事件"来源——明明什么都没坏却偶发变慢/报错，查半天发现是半年前演练忘删的 VS。把故障配置纳入和应用代码相同的 CR 审批/清理流程。
 
 ### ServiceEntry：把外部世界纳入网格
 
