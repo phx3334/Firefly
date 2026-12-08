@@ -1,7 +1,7 @@
 ---
 title: Grafana全家桶
 published: 2026-09-25T23:11:23+08:00
-description: 学习如何基于k8s部署Grafana全家桶,以及常见可观测性系统组件的原理和使用
+description: 学习如何基于k8s部署Grafana全家桶，以及常见可观测性系统组件的原理和使用
 image: './images/a30.avif'
 tags: [可观测性系统,k8s]
 category: '计算机技术'
@@ -23,7 +23,7 @@ lang: '中文'
 
 ## 部署Loki和grafana
 首先通过Terraform将公有云的虚拟机拉起，构建一个k3s集群（或者使用k8s集群）。  
-Loki 是 Grafana Labs 推出的日志聚合系统，定位类似 Prometheus，但只处理日志；Promtail 是官方的日志采集 Agent；Grafana 负责可视化查询。三者关系：**Promtail 采集 → Loki 存储/索引 → Grafana 查询展示**。   
+Loki 是 Grafana Labs 推出的日志聚合系统，定位类似 Prometheus，但只处理日志；日志采集统一交给 **OTel Collector Agent**（DaemonSet + filelog receiver）；Grafana 负责可视化查询。三者关系：**Collector 采集 → Loki 存储/索引 → Grafana 查询展示**。   
 
 ### 添加Grafana Helm仓库
 ```bash
@@ -97,53 +97,71 @@ helm install loki grafana/loki -n loki-stack -f loki.values.yaml
 日志轮转要分三层看，各层由不同组件负责，不要混为一谈：
 | 层级               | 日志内容                                          | 谁负责轮转/删除                                                                  |
 | ------------------ | ------------------------------------------------- | -------------------------------------------------------------------------------- |
-| 容器业务日志       | Pod 写到 stdout/stderr，落到节点 `/var/log/pods/` | kubelet 自动轮转（默认单文件 10Mi、每容器保留 5 个），Promtail 只负责采集        |
+| 容器业务日志       | Pod 写到 stdout/stderr，落到节点 `/var/log/pods/` | kubelet 自动轮转（默认单文件 10Mi、每容器保留 5 个），OTel Collector 只负责采集        |
 | 节点宿主机系统日志 | 内核、SSH 登录、sudo、cron 等                     | rsyslog 负责落盘，logrotate 负责切分压缩，发行版默认已装好并配置，一般无需手动改 |
 | Loki 后端存储      | COS 中的 chunk 和索引对象                         | 上面 values 里的 compactor retention，按保留期定期删除                           |
 云原生时代业务都容器化跑在 K8s 上，前两层开箱即用，**真正需要主动配置的只有第三层**。注意 `index.period: 24h` 只是**切分**索引（每天滚动一张新表、旧表转只读），并不会删除数据；不开启 compactor，COS 桶会只增不减。values 里最关键的是 `storage` 段，它决定 Loki 数据存哪、怎么存。
 
- `filesystem`字段（本地存储）只适合 Demo：日志写在 Pod 所在节点的磁盘上，Pod 漂移或节点故障就会丢数据，且磁盘容量有限、无法多副本共享。生产环境一般换成 S3 兼容的对象存储(storage下面写对象存储的配置)，此外云平台上的对象存储的容量几乎是无限的
+`filesystem`字段（本地存储）只适合 Demo：日志写在 Pod 所在节点的磁盘上，Pod 漂移或节点故障就会丢数据，且磁盘容量有限、无法多副本共享。生产环境一般换成 S3 兼容的对象存储(storage下面写对象存储的配置)，此外云平台上的对象存储的容量几乎是无限的
 
 ### 多租户
 **实际用处**：一个公司往往只有一套 Loki 集群，但有多个业务线（电商、支付、游戏……），既要共用基础设施省钱，又不希望 A 业务组的人能翻到 B 业务组的日志——既涉及权限边界，也避免相互干扰。多租户就是用**逻辑隔离**解决这个问题：数据物理上存在同一套 Loki 里，但每条日志都带一个"租户"身份，查询时只能取到自己租户的那份。
 **隔离原理**：
-1. **写入时打标**：Promtail 配置 `tenant_id`，推送日志时把它放进 HTTP 请求头 `X-Scope-OrgID`。Loki 开启 `auth_enabled: true` 后，会把这个 ID 作为日志数据的一部分，连同标签索引、日志块一起存储——相当于每条日志都盖了"属于谁"的章。
+1. **写入时打标**：采集端（OTel Collector 的 `otlphttp` exporter）在 `headers` 里配置 `X-Scope-OrgID`，每次推送都带上。Loki 开启 `auth_enabled: true` 后，会把这个 ID 作为日志数据的一部分，连同标签索引、日志块一起存储——相当于每条日志都盖了"属于谁"的章。
 2. **查询时鉴权过滤**：Grafana 数据源也必须配置 `X-Scope-OrgID` 请求头。Loki 收到查询请求后，**强制在最内层拼上租户条件**，只在该租户的索引和数据范围内检索，请求方无法通过修改查询语句跨越这个边界。
 3. **没带头或头不合法**：请求直接被拒绝（401/400），拿不到任何数据。
-**举例**：电商组和支付组各自部署一个 Promtail：
+**举例**：电商组和支付组各自部署一个 Collector Agent：
 ```yaml
-# 电商组 Promtail：X-Scope-OrgID = 100
+# 电商组 Collector：X-Scope-OrgID = "100"
 config:
-  clients:
-    - url: http://loki-gateway/loki/api/v1/push
-      tenant_id: 100
+  exporters:
+    otlphttp/loki:
+      endpoint: http://loki-gateway/otlp
+      headers:
+        X-Scope-OrgID: "100"
 
-# 支付组 Promtail：X-Scope-OrgID = 200
+# 支付组 Collector：X-Scope-OrgID = "200"
 config:
-  clients:
-    - url: http://loki-gateway/loki/api/v1/push
-      tenant_id: 200
+  exporters:
+    otlphttp/loki:
+      endpoint: http://loki-gateway/otlp
+      headers:
+        X-Scope-OrgID: "200"
 ```
-- 电商组的 Grafana 数据源配置 `X-Scope-OrgID: 100`，即使查询条件写得很宽泛（如 `{namespace=~".+"}`），Loki 也只会返回租户 100 的日志，**支付组（200）的日志在服务端就被过滤掉了，根本不会返回给前端**——这不是"界面上藏起来"，而是查询引擎层面的数据隔离，所以电商组无法绕过。
+- 电商组的 Grafana 数据源配置 `X-Scope-OrgID: 100`，即使查询条件写得很宽泛（如 `{k8s_namespace_name=~".+"}`），Loki 也只会返回租户 100 的日志，**支付组（200）的日志在服务端就被过滤掉了，根本不会返回给前端**——这不是"界面上藏起来"，而是查询引擎层面的数据隔离，所以电商组无法绕过。
 - 支付组的 Grafana 配 `X-Scope-OrgID: 200`，同理只能看自己的。
 - 平台管理员需要跨组排障时，可配置 `X-Scope-OrgID: 100|200` 并在 Loki 端开启多租户联合查询（`multi_tenant_queries_enabled: true`），权限由管理员侧统一控制。
 
-### 安装Promtail
-Promtail 以 **DaemonSet** 方式部署，保证每个 Node 节点运行一个实例，自动采集本节点所有 Pod 的日志。
+### 安装OTel Collector Agent
+Collector 以 **DaemonSet** 方式部署，保证每个 Node 节点运行一个实例，`filelog` receiver 自动采集本节点所有 Pod 的日志，`otlphttp` exporter 把日志转成 OTLP 协议推给 Loki。
 
-编写 `promtail.values.yaml`：
+编写 `otel-agent.values.yaml`：
 ```yaml
-# promtail.values.yaml
+# otel-agent.values.yaml
+mode: daemonset
+presets:
+  logsCollection:
+    enabled: true            # 生成 filelog 采集配置，并自动挂载宿主机 /var/log/pods
 config:
-  clients:
-    - url: http://loki-gateway/loki/api/v1/push   # 推送到 Loki 网关
-      tenant_id: 100                              # 租户ID，必须配置，且要与 Grafana 数据源的 X-Scope-OrgID 请求头一致
+  exporters:
+    otlphttp/loki:
+      endpoint: http://loki-gateway/otlp   # otlphttp 会自动再拼 /v1/logs，最终打到 /otlp/v1/logs
+      headers:
+        X-Scope-OrgID: "100"                # 租户ID，必须与 Grafana 数据源的 X-Scope-OrgID 一致
+  service:
+    pipelines:
+      logs:
+        receivers: [filelog]
+        processors: [batch]
+        exporters: [otlphttp/loki]
 ```
 
 安装： 
 ```bash
-#grafana/promtail是仓库名/chart名
-helm install promtail grafana/promtail -n loki-stack -f promtail.values.yaml
+helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+helm repo update
+helm install otel-agent open-telemetry/opentelemetry-collector \
+  -n loki-stack -f otel-agent.values.yaml
 ```
 
 ### 安装Grafana
@@ -165,16 +183,18 @@ kubectl port-forward --namespace loki-stack service/grafana 3000:80
 ### LogQL查询语言
 LogQL 是 Loki 的查询语言，语法由两部分组成：
 
-**1）日志流选择器**：通过标签（K8s 工作负载 label 自动生成）圈定日志流范围，标签匹配符有 4 种：
-- `=`：标签等于，如 `{app="loki"}`
+**1）日志流选择器**：通过标签（OTel 采集链路上，由日志路径解析出的 Pod/容器元数据自动生成）圈定日志流范围，标签匹配符有 4 种：
+- `=`：标签等于，如 `{k8s_container_name="loki"}`
 - `!=`：标签不等于
-- `=~`：标签正则匹配，如 `{app=~"loki|promtail"}`
+- `=~`：标签正则匹配，如 `{k8s_container_name=~"loki|grafana"}`
 - `!~`：标签正则排除
 
+> OTLP 资源属性转成 Loki 索引标签时，点号会被替换成下划线：`k8s.container.name` → `k8s_container_name`、`k8s.namespace.name` → `k8s_namespace_name`、`k8s.pod.name` → `k8s_pod_name`，查询时必须用归一化后的名字。
+
 **2）日志管道操作符**：在选中的日志流内逐行过滤：
-- `|=`：包含匹配，如 `{app="loki"} |= "metrics.go"`
+- `|=`：包含匹配，如 `{k8s_container_name="loki"} |= "metrics.go"`
 - `!=`：排除包含关键字的日志行
-- `|~`：正则包含，如 `{app="loki"} |~ "error|warn"`
+- `|~`：正则包含，如 `{k8s_container_name="loki"} |~ "error|warn"`
 - `!~`：正则排除
 
 ### 结构化日志与进阶查询
@@ -185,20 +205,20 @@ LogQL 是 Loki 的查询语言，语法由两部分组成：
 
 **用解析器提取字段**：
 ```text
-{app="loki"} |= "metrics.go" | logfmt | duration > 10ms
-{app="loki"} | json | status=200
+{k8s_container_name="loki"} |= "metrics.go" | logfmt | duration > 10ms
+{k8s_container_name="loki"} | json | status=200
 ```
 
 **重写日志输出格式**（必须先经过解析器）：
 ```text
 #重写后，单个日志内容只包括状态码和耗时
-{app="loki"} |= "metrics.go" | logfmt | line_format "{{.status}} {{.duration}}"   
+{k8s_container_name="loki"} |= "metrics.go" | logfmt | line_format "{{.status}} {{.duration}}"   
 ```
 
 **从日志直接算指标**：
 ```text
 quantile_over_time(0.99,
-  {app="loki"} |= "metrics.go" | logfmt | unwrap duration(duration) [1m]
+  {k8s_container_name="loki"} |= "metrics.go" | logfmt | unwrap duration(duration) [1m]
 ) by (status)
 ```
 - `unwrap duration(duration)` 把 `duration` 字段从文本转为可计算的时长样本。
@@ -209,41 +229,41 @@ quantile_over_time(0.99,
 ## Loki日志采集原理
 ### Pod日志存在哪里
 K8s 中所有 Pod 写到 stdout/stderr 的内容，会被容器运行时（Docker/containerd）自动落到宿主机的日志目录`/var/log/pods/*`
-### Promtail如何采集到这些日志
-Promtail 以 DaemonSet 方式部署，保证集群**每一个节点上都会跑一个 Promtail Pod**，负责采集本节点上所有容器的日志。
-容器的 stdout/stderr 日志，本质是容器运行时（containerd）直接写到宿主机磁盘上的；Promtail 通过 `hostPath` 把宿主机目录只读挂载进自身容器，只是读取宿主机上已经生成好的日志文件，不会修改、删除原始日志，也不会自己额外存储日志。
+### OTel Collector如何采集到这些日志
+Collector Agent 以 DaemonSet 方式部署，保证集群**每一个节点上都会跑一个 Collector Pod**，`filelog` receiver 负责读取本节点上所有容器的日志。
+容器的 stdout/stderr 日志，本质是容器运行时（containerd）直接写到宿主机磁盘上的；Collector 通过 `hostPath` 把宿主机 `/var/log/pods` 只读挂载进自身容器，`filelog` receiver 只是持续 tail 读取已生成好的日志文件，不会修改、删除原始日志，也不会自己额外存储日志。上面的 `presets.logsCollection` 会自动生成这段挂载，手工编写 DaemonSet 时才需要自己写：
 ```yaml
 volumeMounts:
-  - name: pods
-    mountPath: /var/log/pod_name   #容器内部的路径。
-    readOnly: true            # 只读挂载，只采集不修改
+  - name: varlogpods
+    mountPath: /var/log/pods      # 与宿主机同路径（filelog 依赖该路径解析 Pod 元数据）
+    readOnly: true                # 只读挂载，只采集不修改
 volumes:
-  - name: pods
+  - name: varlogpods
     hostPath:
-      path: /var/log/pods           #整个节点全部 Pod 的日志入口目录
+      path: /var/log/pods         # 整个节点全部 Pod 的日志入口目录
 ```
 
 ### 完整数据流
 ```
 Pod stdout/stderr
   → 节点 /var/log/pods/**/0.log
-  → Promtail（DaemonSet，类似 tail -f 持续读新行）
-  → HTTP POST  http://loki-gateway/loki/api/v1/push
-  → Loki（建立标签索引 + 存储日志块）
+  → OTel Collector Agent（DaemonSet，filelog receiver 类似 tail -f 持续读新行）
+  → OTLP HTTP POST  http://loki-gateway/otlp/v1/logs
+  → Loki（把 k8s.* 资源属性转成索引标签 + 日志体存成块）
   → Grafana 调用 Loki Query 接口查询展示
 ```
-多租户隔离靠 Promtail 配置里的 `tenant_id` 实现，它最终体现在推送请求的 `X-Scope-OrgID` 头上。排查采集问题时，可以先到节点上 `ls /var/log/pods` 确认源头日志是否正常生成。
+多租户隔离靠 Collector `otlphttp` exporter 的 `headers.X-Scope-OrgID` 实现，每个推送请求都带着它。排查采集问题时，可以先到节点上 `ls /var/log/pods` 确认源头日志是否正常生成。
 ### Loki为什么轻量且成本低
 - **只索引元数据，不做全文索引**：Loki 仅对时间戳和 Labels 建索引，日志正文以压缩块（chunk）原样存储。
 - **存储成本极低**：相比 ELK/EFK 对全部文本做倒排索引，Loki 通常可节省约 90% 的存储空间，内存占用也更低。
-- **查询分两步**：先用标签（Prometheus 风格的 key-value，如 `{app="loki", container="loki", job="loki-stack/loki"}`）快速定位日志流，再在少量匹配的流内做关键字 grep，而不是全局检索。
+- **查询分两步**：先用标签（Prometheus 风格的 key-value，如 `{k8s_namespace_name="loki-stack", k8s_container_name="loki"}`）快速定位日志流，再在少量匹配的流内做关键字 grep，而不是全局检索。
 - 代价是**不擅长任意文本的全文检索**，因此要求日志带规范标签、正文尽量结构化。
 ### Loki的核心组件
 Loki 的组件按**写入链路、读取链路、后端服务**三组划分。所有组件用的是同一个镜像，只是启动参数 `-target` 不同；单片模式下它们全部运行在一个进程里。
 ```mermaid
 flowchart TD
     subgraph EXT [集群外部]
-        P["Promtail / Fluent Bit<br/>（日志采集，带 X-Scope-OrgID）"]
+        P["OTel Collector Agent<br/>（filelog 采集，带 X-Scope-OrgID）"]
         G["Grafana<br/>（查询与可视化）"]
     end
 
@@ -268,7 +288,7 @@ flowchart TD
 
     OBJ[("S3 / COS 对象存储<br/>chunks 日志块 + TSDB 索引")]
 
-    P -->|"/loki/api/v1/push 写入"| GW --> D --> I
+    P -->|"/otlp/v1/logs 写入"| GW --> D --> I
     I -->|尚未 flush 的热数据在内存| Q
     I -->|定时 flush chunk 和索引| OBJ
     G -->|"/loki/api/v1/query 查询"| GW --> QF --> QS --> Q
@@ -278,7 +298,7 @@ flowchart TD
     R --> QF
 ```
 各组件作用：
-- **Gateway（网关）**：一个 Nginx，按 URL 把写入请求（`/push`）转发给 Distributor、查询请求转发给 Query Frontend，是外部访问 Loki 的唯一入口。
+- **Gateway（网关）**：一个 Nginx，按 URL 把写请求（`/loki/api/v1/push`、OTLP 的 `/otlp/v1/logs`）转发给 Distributor、查询请求转发给 Query Frontend，是外部访问 Loki 的唯一入口。
 - **Distributor（分发器）**：写入链路第一站，无状态。负责校验 `X-Scope-OrgID` 租户、限流、把日志按一致性哈希分发到多个 Ingester。
 - **Ingester（写入器）**：有状态。接收日志后先在内存中攒成 chunk，并写一份本地 WAL 防宕机丢失；攒够一批或超时后 flush 成 chunk 对象和索引写入对象存储。**查询最近的"热数据"直接问它要**，不用访问对象存储。
 - **Querier（查询器）**：无状态。解析 LogQL，同时向 Ingester 查内存中的热数据、向 Store Gateway 查对象存储中的历史冷数据，两边结果合并后返回。
@@ -313,15 +333,17 @@ flowchart TD
 上文 Loki 解决了**日志**这一支柱，接下来用 Prometheus 解决**指标**。
 
 ### K8s系统级指标从哪来
-先搞清楚监控数据的源头。容器指标的采集链路是固定的：
+先搞清楚监控数据的源头。kubelet 内嵌的 cAdvisor 采集容器指标，但对外是两条完全不同的消费链路，不要串成一条：
 
-```
-容器运行时 → cAdvisor → kubelet → metrics-server → API Server → HPA / kubectl top
+```text
+容器运行时 → cAdvisor（内嵌在 kubelet 中）
+                ├→ kubelet /metrics/cadvisor → Prometheus 抓取（全量容器指标）
+                └→ kubelet Summary API（/metrics/resource）→ metrics-server → Metrics API → HPA / kubectl top
 ```
 
-- **cAdvisor**：内置在 kubelet 中，负责收集、聚合、导出容器运行时指标
-- **kubelet**：通过 `/metrics/resource` 和 `/stats` 端点暴露指标，提供 Summary API
-- **metrics-server**：独立附加组件，聚合指标后提供 Metrics API，供 HPA 扩缩容和 `kubectl top` 消费
+- **cAdvisor**：以库的形式内嵌在 kubelet 中，负责采集容器运行时指标，不单独部署
+- **kubelet**：对外暴露 `/metrics/cadvisor`、`/metrics/resource`、`/metrics/probes` 等端点，并提供 Summary API
+- **metrics-server**：只消费 kubelet Summary API 的精简指标，聚合成 Metrics API 供 HPA 和 `kubectl top` 使用——它不读 cAdvisor 的 `/metrics`，也不存历史数据
 
 这些端点手动就能访问，可以先直观感受一下。启动本地代理后：
 ```bash
@@ -336,9 +358,9 @@ curl http://127.0.0.1:8001/api/v1/nodes/node1/proxy/metrics/probes
 ```
 输出全是 Prometheus 格式文本，**重点指标**：
 - `container_cpu_usage_seconds_total`：CPU 使用时间（Counter 类型，通过 rate 算出使用率）
-- `container_memory_working_set_bytes`：内存工作集——**这是 OOM 判断依据**，超过 limit 即被驱逐
+- `container_memory_working_set_bytes`：内存工作集——**这是 OOM Kill 的判断依据**，超过 limit 会被内核杀掉（节点压力驱逐看的是另一套 eviction 阈值）
 - `container_start_time_seconds` / `container_last_seen`：容器启动时间与最后可见时间
-- `prober_request_duration_seconds`：按 Liveness/Readiness 分类统计的探针耗时
+- `prober_probe_duration_seconds`：按 `probe_type`（Liveness/Readiness/Startup）分类统计的探针耗时
 
 ### Prometheus Operator：用CRD管理监控
 通过 CRD 把 Prometheus 和 Alertmanager 也变成 K8s 资源，并通过标签选择器自动发现监控目标，无需手写服务发现和认证配置。
@@ -905,7 +927,7 @@ func userSvcHandler(w http.ResponseWriter, r *http.Request) {
 
 - **W3C TraceContext**：Propagator 的**标准化格式**（W3C 规范），取代早期 Jaeger/B3 等各家私有 header。不同厂商的 SDK 都认它，混用（Java 服务调 Go 服务）链路也能接上，是当前默认选择。
 
-- **traceparent**：W3C TraceContext 定义的核心请求头，他是http请求头中的一个字段，形如：
+- **traceparent**：W3C TraceContext 定义的核心请求头，它是 HTTP 请求头中的一个字段，形如：
   ```
   traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
   #             版本  trace_id（16字节）        span_id（8字节）   采样标志
@@ -921,7 +943,7 @@ ctx = baggage.ContextWithBaggage(ctx, b)
 // 下游用 baggage.FromContext(ctx) 读取
 ```
 
-- **tracestate**：也属于tracecontext,是一个http header中的一个字段，用来给追踪组件、服务网格携带私有扩展信息，跟随 traceparent 跨服务流转；属于基础设施层面的扩展，业务一般不使用，丢失不影响链路主干。
+- **tracestate**：也属于 W3C TraceContext，是 HTTP 请求头中的一个字段，用来给追踪组件、服务网格携带私有扩展信息，跟随 traceparent 跨服务流转；属于基础设施层面的扩展，业务一般不使用，丢失不影响链路主干。
 
 - **OTLP**：OpenTelemetry 自定义的**数据导出协议**（基于 protobuf，走 gRPC 4317 或 HTTP 4318），把 SDK 产出的 traces/metrics/logs 统一推给后端——前文 Tempo"原生接收 OTLP"即指它。数据流向：**SDK → OTLP → Collector（可选，做缓冲/改写/分发）→ Tempo 等后端**；换后端只改导出地址，代码零改动。
 
@@ -940,7 +962,7 @@ SDK 侧是异步 Batcher 攒 span。
 靠 `PeriodicReader` 定时（比如 10s）一次性读取当前聚合值打包上报。
 不是每一次调用就发包，指标是**聚合统计值**。
 - **Logs（日志）：事件驱动**   
-生产主流方案不走 OTel Log SDK：而是业务打印到 stdout，由 Promtail 采集，不走业务代码上报这条路线。
+生产主流方案不走 OTel Log SDK：而是业务打印到 stdout，由 OTel Collector Agent 的 filelog receiver 采集，不走业务代码上报这条路线。
 #### 采样机制不一样
 - Trace：有头部采样（SDK ParentBased）、尾部采样（Collector tail_sampling processor），可以丢弃整条链路；
 - Metrics：**一般不用这种按 trace 的采样**；指标很少做采样，大多是全部上报；如果要降量，是做聚合降精度；
@@ -967,7 +989,7 @@ SDK 侧是异步 Batcher 攒 span。
 - 缺点：多一个组件，系统复杂度和维护成本上升，且引入落盘延迟。
 
 K8s 上的实际分工（一个服务一个容器，采集必须从业务里拆出去）：
-- **日志走②**：本文 Loki 方案即此——Pod 只写 stdout，kubelet 落盘到节点 `/var/log/pods/`，Promtail 独立 DaemonSet 按 At-Least-Once 语义搬文件，业务容器完全无感。
+- **日志走②**：本文 Loki 方案即此——Pod 只写 stdout，kubelet 落盘到节点 `/var/log/pods/`，OTel Collector Agent 独立 DaemonSet 按 At-Least-Once 语义搬文件，业务容器完全无感。
 - **链路/指标走①，但中间垫一层 Collector**：SDK 只往本地端口批量推送，缓冲、重试、改写、分发全在独立部署的 Collector 里做——后端故障时 Collector 缓冲顶住，拿到②"不丢"的好处，又不占用业务 Pod 资源。
 
 **实战例子**：大促洪峰时如果应用直接 HTTP 上报，CPU 打满的第一个牺牲品就是上报线程——恰好丢掉最需要复盘的数据。采集拆到 DaemonSet / Collector 后，业务再忙，采集组件也照常匀速搬数据。
@@ -997,7 +1019,7 @@ K8s 上的实际分工（一个服务一个容器，采集必须从业务里拆�
 **头采**三要点（前文 Sampler 条目的展开）：
 - `TraceIdRatioBased` 对 trace_id 做确定性哈希——同一个 trace 在任何实例上算出的结论都一致；配合 **ParentBased**（决定通过 traceparent 的采样标志位传播）保证整条链同采同不采。
 - **按服务定比例，忌全局一刀切**：结算接口 50 QPS 全采 100%，搜索接口 2 万 QPS 采 1%——统一设 10% 会把结算的关键链路采丢、把搜索的量灌爆。
-- **SDK 侧采样**省网络但改比例要发版；**Collector 侧采样**改配置即生效。生产常见组合：**SDK 全开（AlwaysOn）+ Collector 集中降量**，平台团队调策略零发版。
+- **SDK 侧采样**省网络但改比例要发版；**Collector 侧采样**改配置即生效。生产常见组合：**SDK 全开（AlwaysOn）+ Collector 集中降量**，平台团队调策略零发版。前提是**降量只发生在 Collector**——一旦在源头按比例头采，错误和慢请求会先被按比例丢掉，下文的尾采就无米下锅了。
 
 **尾采**的三个旋钮：
 
@@ -1012,7 +1034,7 @@ K8s 上的实际分工（一个服务一个容器，采集必须从业务里拆�
 另一个硬约束：**同一条 trace 的所有 Span 必须落到同一个 Collector 实例**，否则谁也凑不齐完整链路做决策——多副本 Collector 前要加 `loadbalancingexporter` 按 trace_id 一致性路由。
 
 ### 生产标配：头尾混合
-两段式：**头采在源头把量压进预算，尾采在 Collector 把关键链路捞回来**。策略自上而下匹配、命中即定，所以**具体规则在前、概率兜底在后**：
+两段式：**头采在源头把量压进预算（比例要留足），尾采在 Collector 把错误/慢请求捞回来**。策略自上而下匹配、命中即定，所以**具体规则在前、概率兜底在后**：
 
 ```yaml
 # otel-collector-config.yaml（节选）：tail_sampling 处理器

@@ -281,6 +281,78 @@ kubectl label namespace bookinfo istio.io/dataplane-mode=ambient
 
 一句话总结接入模型：**网关天生有 Envoy（安装即带），业务 Pod 靠标签注入（webhook 自动塞）**——两批 Pod 的 Envoy 到位后，istiod 才有"工人"可下发配置，后面的流量治理资源才有执行者。
 
+## 网格边界：哪些服务该进，哪些不该
+
+网格不是"集群里所有 Pod 的网络基础设施"。它治理的是**东西向、协议可解析、无状态的服务间调用**——按这个画像套，该不该进一眼可辨；真正需要展开的，是数据库、消息队列这类"看起来也是服务"的中间件。
+
+### 先过三个问题
+
+三个问题全"是"，才值得注入：
+
+1. **流量是 HTTP/1.1、HTTP/2 或 gRPC 吗？** Istio 的 L7 能力（路由、重试、熔断、按 header 授权）只对它能解析的协议生效；
+2. **服务无状态、可随时重建吗？** Sidecar 与 Pod 同生共死，升级代理、改注入参数都要滚动重启——有状态服务扛不住这个耦合；
+3. **真的用得上网格能力吗？** 灰度、mTLS、统一遥测、跨语言治理——用不上，注入就只剩成本。
+
+### 该进的：业务侧无状态服务
+
+| 类型 | 为什么进 |
+| ---- | ---- |
+| 自研微服务（HTTP/gRPC） | 网格的 L7 能力就是为它设计的：灰度、重试超时、熔断、mTLS、自动遥测 |
+| BFF / 聚合层 / 内部 API | 调用方多、下游多，路由与熔断收益最大 |
+| 多语言、跨团队共享的服务 | 各语言 SDK 版本漂移，治理下沉到 Sidecar 才统一 |
+| 需要 A/B、金丝雀、按身份授权的服务 | `VirtualService` / `AuthorizationPolicy` 的原生场景 |
+| 新服务 / 非核心业务 | 影响面小，适合先跑通 2/2 注入与回滚流程 |
+
+### 不该进的：五类典型
+
+1. **有状态中间件**：MySQL、Redis、Kafka、Elasticsearch、MongoDB、etcd、ZooKeeper、ClickHouse……理由下一节单独展开。
+2. **批处理 / Job / CronJob**：跑完就该退出，注入后 Envoy 进程不结束，Job 会卡在 Running（要靠 native sidecar 或额外的退出策略收拾）；这类任务通常只调几个服务，治理需求很低。
+3. **系统与基础设施组件**：kube-system 组件、CNI、日志/监控 agent、CSI、istiod 自身——要么需要直连全集群（注入挡路），要么形成循环依赖；
+4. **网关自己**：ingress/egressgateway 本来就是 Envoy Deployment，不需要再叠一层 Sidecar。
+5. **极小规模或极端性能敏感的服务**：几个服务的小系统，SDK + K8s 原生能力更划算；高频交易、大数据组件间通信，两跳代理的延迟不可接受。
+
+### 举例：交易链路上的服务为什么该进
+
+以电商下单链路为例：`order`（订单，Java）调用 `inventory`（库存，Go）、`payment`（支付，Java）、`risk`（风控，Python）——全部无状态、HTTP/gRPC：
+
+```text
+用户 → ingressgateway → order ──→ inventory
+                          ├──→ payment
+                          └──→ risk
+```
+
+注入 Sidecar 后，这条链路上的每一项能力都对应一个真实诉求：
+
+| 能力 | 在这条链路上的落点 | 不进网格得自己做什么 |
+| ---- | ---- | ---- |
+| mTLS + 身份授权 | payment 只认 `sa/order`：网格外握手被拒，网格内其他身份被 AuthorizationPolicy 拦成 403 | 每个语言集成证书 SDK，证书轮换自己管 |
+| 超时 + 重试 | order→inventory 设 2s 总超时、500ms 单次超时，只重试连接失败 | 客户端库各写一套，参数和行为随语言漂移 |
+| 灰度 / A-B | risk v2 按 5% 权重切流，出错改权重即回滚 | 代码里写权重路由或改 Nginx，回滚要发版 |
+| 自动遥测 | 每次调用自动产出指标与调用链，慢在 inventory 还是 payment 一眼定位 | 每个服务埋 OTel SDK，还得统一采样与标签 |
+| 多语言一致 | Java / Go / Python 共用同一套 Sidecar 行为 | 三种语言各维护一份治理 SDK，版本对齐成本高 |
+
+一句话：**这条链路上的服务是"无状态 + HTTP/gRPC + 需要统一治理"的典型画像**——灰度、安全、观测的诉求真实存在，两跳代理的成本相对收益可以接受，所以该进。反过来，如果只是两个内部小工具互调、没有灰度/安全/多团队诉求，注入就只剩成本；
+
+### 举例：MySQL / Redis 为什么停在网格外
+
+"都是服务，为什么数据库不注入？"五个理由，按重要性排：
+
+1. **协议不对路，核心能力用不上**。Istio 的治理建立在能解析 HTTP/gRPC 之上；MySQL 协议、Redis 的 RESP 在网格里按不透明 TCP 处理，只能拿到 L4 转发和 TCP 级指标，路由、按请求重试、基于响应码的熔断全部没有——付了 Sidecar 的成本，只买到一条 L4 代理。
+2. **有状态 + 连接语义敏感**。数据库/缓存靠长连接、事务、游标、pub/sub、pipeline 工作，客户端库自己维护拓扑（Redis Cluster 的 MOVED 重定向、MySQL 主从、Kafka metadata）。Sidecar 的连接池、超时、连接老化、重试是给无状态 HTTP 请求设计的，插进这些语义里轻则行为诡异，重则数据错乱。
+3. **性能与稳定性代价不可接受**。数据库在调用链最热的位置，每个客户端多两跳代理 = 延迟增加 + 故障点翻倍；更致命的是**升级代理要滚动重启 Pod**——为一次 Sidecar 升级去重启数据库，没有生产团队会接受。
+4. **安全与监控已有成熟方案**。数据库有自己的 TLS、账号 ACL、IP 白名单，K8s 侧有 NetworkPolicy；监控有 mysqld-exporter / redis-exporter，指标比 TCP 遥测细得多。网格 mTLS 在这里是重复建设，不是补缺。
+5. **注入常与 Operator 打架**。云上 MySQL/Redis 多为 Operator 管理（主从切换、扩缩容、备份），Pod 模板与生命周期被 Operator 掌控，塞进 Sidecar 会打乱它的滚动更新和探针假设。
+
+**关键区别**：不进网格的是**中间件服务端**；调用它的业务 Pod 该注入照样注入——出向流量仍被业务侧 Sidecar 管着。只是到 MySQL 这一段，auto mTLS 会因对端不在网格而降级为明文（PERMISSIVE）；要加密数据库链路，靠的是**数据库原生 TLS**（集群外目标用 egressgateway + TLS origination），不是网格。
+
+### 边界怎么落地
+
+- **namespace 是总开关**：业务命名空间打 `istio-injection=enabled`，中间件命名空间不打——最不容易出错的切法。
+- **Pod 级例外用 annotation**：已开注入的 namespace 里，个别 Pod 要排除就加 `sidecar.istio.io/inject: "false"`；反向"namespace 不开、单 Pod 开"不推荐，依赖 webhook 的匹配方式，容易失效。
+- **配置范围再收一层**：注入后用 `Sidecar` CR 限定每个 namespace 只接收自己需要的配置（见后文策略③），控制面下发量和 Envoy 内存都省。
+
+一句话收口：**网格收编的是"需要被治理的服务间流量"，不是"集群里所有 Pod"**——业务服务进网格拿治理能力，MySQL/Redis 这类有状态中间件留在网格外，用数据库自己的 TLS、ACL 和 exporter，才是生产常态。
+
 ## 流量治理资源
 
 Istio 的流量治理全靠几类 CR，按"流量从哪进、到哪去"理解它们的分工：
@@ -916,7 +988,7 @@ DestinationRule 复用实战那份 `v1/v2` subsets 即可，唯一的变化就�
 
 **② 入口：逻辑拆、物理合**：常态是一个集群只养 1~2 个 ingressgateway Deployment（多副本 + HPA），上面挂几十个 Gateway CR——**按域名/业务域拆 Gateway，不按团队拆 Deployment**。道理很实在：Envoy 靠 SNI/Host 天然分流多域名，拆逻辑规则零成本、秒级生效；拆部署则是每个团队各养副本、各自的 LB/证书/HPA，网关碎片化、资源闲置、升级标准分裂。多团队协作靠 RBAC 按资源隔离：平台团队持有网关 Deployment（升级、HPA、PDB 归它管），业务团队只维护自己的 Gateway/VS。补一句：不少大厂最外层根本不走 istio-ingressgateway，而是 APISIX/自研网关打头阵、Istio 退到内层做网格入口——但"逻辑拆、物理合"的原则同样适用。
 
-**③ 网格范围收敛**：不是所有 workload 都进网格——边角服务、批处理任务不注入；用 Sidecar CR 限定每个 namespace 只接收自己需要的配置，控制 istiod 的下发量与内存。网格越大越要主动"圈边界"，否则控制平面被无关配置灌满。
+**③ 网格范围收敛**：不是所有 workload 都进网格——有状态中间件、边角服务、批处理任务不注入（取舍见前文「网格边界」一节）；用 Sidecar CR 限定每个 namespace 只接收自己需要的配置，控制 istiod 的下发量与内存。网格越大越要主动"圈边界"，否则控制平面被无关配置灌满。
 
 **④ 配置当代码管**：VirtualService / DestinationRule / AuthorizationPolicy 全走 GitOps——PR 评审 → 合并 → istiod 秒级下发，YAML 是唯一事实来源，出问题 `git revert` 就是回滚；故障注入这类危险配置纳入同一套审批与清理流程（测完即删，见前文故障注入一节）。
 
