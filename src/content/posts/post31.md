@@ -621,7 +621,7 @@ terraform {
 
 - OSS bucket 已存在，开启版本控制、服务端加密、私有 ACL；
 - TableStore 实例和表已存在，**表的主键必须叫 `LockID`、类型 String**；
-- 执行 Terraform 的身份对该 bucket/表有读写权限（最小权限，见下一节）。
+- 执行 Terraform 的身份对该 bucket/表有读写权限。
 
 **锁的机制**：而是跑命令时先在 **TableStore** 里写一条 `LockID` 记录：
 
@@ -635,40 +635,6 @@ terraform plan/apply
 
 - 锁已存在 → 第二个 `apply` 直接报 `Error acquiring the state lock`，阻止并发写坏 state；
 - 锁信息包含谁、什么时候、哪台机器获取的；确认没有正在运行的任务后，才能 `terraform force-unlock <lock-id>`；
-
-#### RAM角色权限配置
-
-阿里云上的生产配置，核心是四句话：**不用主账号 AK、最小权限、临时凭证优先、执行身份与业务身份分离**。
-
-**① 身份分层**
-
-| 身份 | 用途 | 生产做法 |
-| ---- | ---- | ---- |
-| 主账号（root） | 只做账号级配置 | 不创建 AK，控制台登录开 MFA |
-| Terraform 执行身份 | CI/运维跑 plan/apply | 专用 RAM 用户或 RAM 角色，只授该环境所需权限 |
-| 业务实例角色 | ECS 上的 CSI/应用访问云 API | 实例 RAM 角色 + STS，不在集群放 AK（本项目 `ram.tf`） |
-| 人工运维 | 登录控制台/CLI | 独立 RAM 用户，按组授权，开 MFA |
-
-**② 最小权限**
-
-- 优先自定义策略，按 **Action + Resource + Condition** 收窄；不要图省事挂 `AliyunECSFullAccess`、`AdministratorAccess`；
-- 只授本环境、本资源：尽量把 `Resource` 限到具体 VPC/ECS/SLB 的 ARN，确实不支持资源级授权的 API 才用 `"Resource": "*"`；
-- 删除类动作（`Delete*`、`Release*`）单独评估，必要时拆成两个角色/两套策略；
-- 给角色加 **PermissionsBoundary**，即使策略写宽了也有上限兜底。
-
-**③ 临时凭证优先**
-
-- CI（GitHub Actions、K8s）用 OIDC / AssumeRole 换 STS，不落长期 AK；
-- ECS 上用实例 RAM 角色，Pod 通过元数据拿 STS（本项目 CSI 就是这么做的）；
-- 必须用 AK 的场景：专用 RAM 用户 + 定期轮转 + 只存 CI secret，绝不进 Git、不进 `.tfvars`、不写进 provider 块。
-
-**④ 可审计**
-
-- 开 ActionTrail，记录所有 OpenAPI 调用；
-- 定期用 RAM 的权限审计/策略模拟检查"实际用了哪些权限、授了哪些多余权限"；
-- 分环境/分账号：prod 与 test 用不同账号或至少不同角色，state 与凭证隔离。
-
-本项目的 `ram.tf` 是一个具体例子：CSI 角色只允许 `ecs.aliyuncs.com` 来 assume，策略只给云盘创建/挂载/卸载/删除等动作，再绑定到 worker 实例——**集群里没有任何 AK**。细节见后文「ram.tf」一节。
 
 ### HCL 语法速览：块、参数与引用
 
