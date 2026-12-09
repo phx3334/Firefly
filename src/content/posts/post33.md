@@ -113,12 +113,12 @@ XDP（驱动层，无 skb）
   ↓
 TC ingress（收包方向）     ← eBPF 挂载点 ①
   ↓ 路由决策
-- 目标 IP 是本机：走 `ip_local_deliver`；
-- 不是本机且开启转发：走转发；  -> FORWARD -> TC egress（发包方向）      ← eBPF 挂载点 ②
-- 不转发且不是本机：丢弃。                              ↓
-                                                 网卡发出
+- 不转发且不是本机：丢弃。 
+- 不是本机且开启转发：走转发；  -> FORWARD（路由信息可以查找eBPF的哈希表，然后通过`bpf_redirect_peer`转发） -> TC egress（发包方向）      ← eBPF 挂载点 ②
+- 目标 IP 是本机：走 `ip_local_deliver`；                                                                     ↓
+                                                                                                          网卡发出
    ↓
-iptables规则链条
+iptables规则链条或者或者eBPF hash map
    ↓
 传输层:建立TCP或者UDP连接
    ↓
