@@ -394,11 +394,10 @@ calico 的 BGP 模式是自建机房的性能王者，但云上基本用不了�
 
 **能做什么**：
 
-- 网络：CNI、overlay / native routing、ENI 直通、多集群（Cluster Mesh）；
-- 安全：基于 identity 的 NetworkPolicy，支持 L3/L4 和 L7，可做透明加密；
-- 服务：eBPF 替代 kube-proxy，支持 DSR、XDP 加速；
+- 网络：可以作为CNI插件，支持overlay，native routing，多集群网络互通
+- 安全：基于 identity 的 NetworkPolicy，支持 L3/L4 和 L7；
+- 服务：eBPF 替代 kube-proxy。
 - 可观测：Hubble 提供实时流量、策略裁决和 metrics；
-- 服务网格：Cilium Service Mesh 可选，不一定非要上 Istio。
 
 **和传统 CNI 的根本区别**：传统 CNI 用内核现成的网桥、路由、iptables 拼装转发逻辑；Cilium 用 eBPF 程序挂到网络栈钩子上执行转发和策略，规则存在 BPF Map 里，查找是 O(1)。以及一套新的心智模型。官方定义和最新能力以 [Cilium 官方文档](https://docs.cilium.io/) 为准。
 
