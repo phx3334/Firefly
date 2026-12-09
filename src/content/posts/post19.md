@@ -83,20 +83,14 @@ THP是透明大页，平时还是普通 4KB 小页,内核后台线程扫着扫�
       src=172.17.0.3 dst=10.244.1.2 sport=8080 dport=51000
   # 第一行：请求方向（谁访问谁）；第二行：回程期望的方向；431999 是该条目的剩余存活秒数
   ```
-- **它解决的三个问题**：
+- **它解决的问题**：
   1. **NAT 记账**：DNAT/SNAT 改了地址，内核得记住"改前什么样"，回程包才能改回去（K8s 里 Pod 回包能把源 IP 从 Pod IP 还原成 ClusterIP，全靠这条映射）
   2. **有状态匹配**：`iptables -A INPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT` 一条规则放行所有已有连接的回包——不用为回程写第二份规则，防火墙规则量减半
-  3. **给 TCP 状态机兜底**：不依赖应用层，内核自己判定连接处于 NEW/ESTABLISHED/TIME_WAIT 等，UDP/ICMP 这种"无连接"协议也能被追踪（表现为伪状态）
-- **坑**：表容量 `nf_conntrack_max` 有限（默认按内存估算，如 262144），**每条连接占一条、超时才释放**——established 超时默认竟长达 5 天，高并发短连接场景下表会被撑满；表满后**新连接直接丢**（dmesg 报 `table full, dropping packet`）→ 新建连接失败/偶发超时。SNAT 网关、K8s 节点（Service 转发每条连接都进表）最易翻车。排查：`conntrack -C` 对比 count 和 max；解法：调大 `nf_conntrack_max`、调低 established 超时    
+- **坑**：表容量 `nf_conntrack_max` 有限（默认按内存估算，如 262144），**每条连接占一条、正常挥手断开会等待`TIME_WAIT`后才释放**——established 超时默认竟长达 5 天，高并发短连接场景下表会被撑满；表满后**新连接直接丢**（dmesg 报 `table full, dropping packet`）→ 新建连接失败/偶发超时。SNAT 网关、K8s 节点（Service 转发每条连接都进表）最易翻车。排查：`conntrack -C` 对比 count 和 max；解法：调大 `nf_conntrack_max`、调低 established 超时    
 **排障场景**
 - 偶发超时 → 看重传、看 backlog 溢出。  
 - 大量 TIME_WAIT → 短连接风暴，调 tcp_tw_reuse/长连接/端口范围。  
 - 新连接失败 → conntrack 表满。  
-### ipvs
-- **是什么**：内核自带的**四层负载均衡器**（LVS 项目），哈希表存转发规则（查找 O(1)），支持轮询/最少连接/源地址哈希等调度算法，规则增量更新。
-- **对比 iptables 转发**：iptables 靠 NAT 表逐条匹配实现转发，O(n) 线性遍历，规则上千后匹配延迟和 CPU 明显劣化，且更新要全量刷写；IPVS 万级 Service 无压力。
-- **与 kube-proxy 的关系**：kube-proxy 是 K8s 实现 Service 转发（ClusterIP → Pod IP）的组件，提供 iptables / ipvs 两种模式（`--proxy-mode`）——它只是"消费者"，两种模式分别用上面两个内核机制干活。Service 数量大时集群应切 ipvs 模式；更新的 eBPF 方案（Cilium）则绕开两者直接转发。
-- **与 conntrack 的关系**：无论哪种模式，Service 的 DNAT 改写映射都记在 conntrack 里（回程包靠它还原地址），所以 **K8s 节点的 conntrack 表天然是重灾区**——表满就丢新连接。
 
 ## 系统调用与态切换
 **核心概念**
@@ -138,23 +132,3 @@ worker 处理  → 读请求 → filter 链（路由 / 限流 / mTLS）→ 转�
 
 ## eBpf
 后续单独一章
-
-
-## 补充
-### kubeproxy访问一组pod的流程
-以 ipvs 模式为例，Service `10.96.0.10:80` 背后挂 3 个 Pod（`172.17.0.2/3/4:8080`）：
-**控制面（搭规则，一次性）**
-- kube-proxy watch API Server，拿到 Service 和它的 Endpoints（就绪 Pod 列表）
-- 在每个节点内核里创建一条 IPVS 虚拟服务：`ipvsadm -Ln` 可见 `TCP 10.96.0.10:80 → 调度算法(默认 rr)`
-- 每个 Pod IP 注册成该虚拟服务的 real server，Pod 扩缩容时增删对应条目
-- **注意 kube-proxy 不转发任何数据包**，它只负责把"期望的转发规则"写进内核，真正干活的是内核 IPVS
-**数据面（转发每个包）**
-```
-业务 Pod 发包：src=172.17.0.5:51000  dst=10.96.0.10:80   （目标是 ClusterIP）
-  → 包进内核 PREROUTING，IPVS 按调度算法（如轮询）选中 Pod2
-  → DNAT：dst 改写为 172.17.0.3:8080，同时 conntrack 记下映射
-  → 路由到 Pod2（同节点直达，跨节点走 overlay/路由）
-  → 回程包靠 conntrack 把 src 还原成 10.96.0.10:80，业务侧全程只看到 ClusterIP
-```
-- 后续同一条连接的包**不再走调度**，直接查 conntrack 映射转发——所以 Pod 被摘掉后**存量连接不受影响**，只有新连接才会重新调度
-- 排查：`ipvsadm -Ln` 看规则和后端列表、`conntrack -L | grep <clusterip>` 看映射、Pod 都正常但访问不通多半是 kube-proxy 没同步规则或 conntrack 残留脏条目

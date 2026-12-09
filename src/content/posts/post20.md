@@ -202,42 +202,50 @@ ingress 就是为了解决"**外部用户如何通过域名/URL路径，访问�
 
 **第5步：ingress controller 匹配路由规则（7层路由核心）**
 ingress controller 启动后，会通过前面讲过的 **list-watch 机制持续监听 API Server 上的 Ingress 资源**。当你 `kubectl apply` 那条 ingress 规则时，controller 就把规则翻译成自己内部的代理配置（比如 nginx 的 `server`/`location`），并 reload 生效。
-所以当请求到来，它手里有张"路由表"，根据 `Host: a.com` + `Path: /api/health` 一查，命中规则："`a.com/api/*` → service `blog-api` 的 8080 端口"。**这一步就是 ingress 比 service 强的地方——它能读懂 HTTP 域名和路径。**
+所以当请求到来，根据 `Host: a.com` + `Path: /api/health` 一查，命中规则："`a.com/api/*` → service `blog-api` 的 8080 端口"。**这一步就是 ingress 比 service 强的地方——它能读懂 HTTP 域名和路径。**
 
 **第6步：定位后端 service（ClusterIP）**
-ingress controller 现在知道目标是一个叫 `blog-api` 的 service、端口 8080。在集群里，`blog-api` 这个 service 有一个**虚拟 IP（ClusterIP，例如 10.96.0.20）**和映射端口。ingress controller 把请求的目标地址设为 `10.96.0.20:8080`，准备转发。
+ingress controller 现在知道目标是一个叫 `blog-api` 的 service、端口 8080。在集群里，`blog-api` 这个 service 有一个**虚拟 IP（ClusterIP，例如 10.96.0.20）**和映射端口。ingress controller 把请求的目标地址设为 `10.96.0.20:8080`，**建立新的TCP连接**，准备转发。
 
-**第7步：交给 service，由 kube-proxy 做4层负载均衡**
-`10.96.0.20` 是个**虚拟 IP，并不对应任何真实网卡**。真正把"发往这个虚拟 IP 的流量分摊到多个 POD 副本"的，是 **kube-proxy**——这正是前面说的"service 只是一份声明，kube-proxy 才是执行者"的体现。kube-proxy 会监听 service 和 Endpoint 的变化，在**每个节点**上把负载均衡规则写成内核级的转发规则；包到达节点时，内核直接按规则挑一个后端 POD 转发，根本不需要把流量再绕回某个中心负载均衡器。
+**第7步：四层负载均衡——把 ClusterIP 换成某个 POD 的 IP**
+转发包进入ingress-controller所在节点的内核，然后在路由决策前被节点上的转发规则拦下——这些规则是 kube-proxy watch Service/Endpoints 后生成的，作用就一件事：把目标 `10.96.0.20:8080` 换成某个真实 POD 的 `IP:8080`。
 
-kube-proxy 有两种工作模式，负载均衡的实现方式不一样：
+kube-proxy 常见的有 iptables 和 ipvs 两种工作模式，负载均衡的实现方式不一样：
 
-- **iptables 模式（默认）**：kube-proxy 给每个后端 POD 写一条 iptables 的 DNAT 规则，并用 `statistic --mode random --probability` 把它们串成一条"概率链"。以 `blog-api` 有 3 个健康副本为例：
+- **iptables 模式（默认）**：转发包在根据内核中的iptables规则链匹配这个cluster-ip,然后每个后端POD写一条 iptables 的 DNAT 规则，并把它们串成一条"概率链"。以 `blog-api` 有 3 个健康副本为例：
   - 第 1 条：以 1/3 的概率命中，把目标 DNAT 成 POD-1（`10.244.1.15:8080`）；没命中（剩 2/3）就继续往下；
   - 第 2 条：在剩下的流量里以 1/2 的概率命中，DNAT 成 POD-2（`10.244.2.23:8080`）；没命中就继续；
   - 第 3 条：无条件（100%）命中，DNAT 成 POD-3（`10.244.3.7:8080`）。
   
-  长期统计下来每个 POD 大约分到 1/3 流量，实现了**近似随机的负载均衡**。注意 iptables 模式不是严格轮询，而是靠概率分摊；请求量够大时各 POD 趋于均匀，但单个连接级别不够"公平"。
+缺点：新连接的分配没有顺序保证，短时间内连接分布可能抖动；遇上长连接时，不均衡会更明显。
 
-- **ipvs 模式**：kube-proxy 用 Linux 内核的 LVS（IP Virtual Server）来干活。它为 `blog-api` 的 ClusterIP:Port 建一个"虚拟服务"，下面挂 3 个真实服务器（就是 3 个 POD 的 IP:Port），并支持真正的调度算法：
+- **ipvs 模式**：同样转发包根据内核中的iptables规则链匹配这个cluster-ip,然后kube-proxy 用 Linux 内核的 LVS（IP Virtual Server）来干活。它为 `blog-api` 的 ClusterIP:Port 建一个"虚拟服务"，下面挂 3 个真实服务器（就是 3 个 POD 的 IP:Port），以下是常见的调度算法：
   - `rr`（轮询 round-robin）：请求一个一个轮流分给各 POD；
   - `lc`（最少连接 least connection）：优先发给当前连接数最少的 POD；
   - `sh`（源地址哈希 source hashing）：同一客户端 IP 总落到同一 POD，实现**会话保持**；
-  - 另有 `dh`、`sed`、`nq` 等。
   ipvs 是内核态转发、性能远高于 iptables，集群 service 数量很大时推荐开启。
 
-不管哪种模式，最终效果一致：从 `blog-api` 的多个 Endpoint 里挑出一个 POD 的真实 IP:端口（如 `10.244.1.15:8080`），对包做 **DNAT（目标地址转换）**，把目标地址改写掉。
+**补充**： 无论是iptables还是ipvs模式，再进行DNAT时，cluster-ip->pod-ip的这条记录关系都会写到conntrack里面，后续这条连接上的所有包都不走规则链了，直接通过conntrack进行转发，回程包也是一样。但是对于eBPF模式，一般来说在这个场景下是不需要conntrack，因为它自带连接追踪，但在其他场景下，Cilium依旧需要conntrack。
 
-至于"此刻有哪些后端 POD 可用"，由 Endpoints Controller 根据 POD 健康状态维护（`blog-api` 的 3 个副本对应 3 个 Endpoint）。kube-proxy 会据此动态刷新上面的转发规则——某副本挂了，它会被自动移出负载均衡池，流量不再被打到它身上。
+**eBPF 模式（Cilium kube-proxy replacement）**：思路是不再维护"一大片规则表"，而是把转发逻辑编译成小程序，挂到内核的关键挂载点上执行。Cilium 以 CNI 身份部署、开启 kube-proxy replacement 后，节点上可以不装 kube-proxy。回到我们的场景：ingress controller 这个 pod 发起 `connect(10.96.0.20:8080)` 时，挂在该节点 socket 层的 eBPF 程序（connect hook）当场查 BPF map 里的 Service 表、选好 POD，把连接目标直接改写成 `10.244.x.x:8080`（svc.endpoint里面的真实pod-ip），SYN 出协议栈时就已经不指向 ClusterIP；没走 socket 层的流量（比如集群外部进入的包），在包进入节点后由网卡 TC 层的 eBPF 程序做同样的改写，全程不经过 iptables 规则链。
+
+它相对前两种模式的优势：
+- **查找是哈希表 O(1)**：iptables 模式每个包都要沿规则链逐条匹配，Service 上千后开销线性增长；eBPF 一次 map 查找就定位到后端。
+- **更新是原子改 map**：Endpoints 一变，iptables 模式要重写整张表，规模大时会明显卡顿；eBPF 只改对应表项，不影响现有连接。
+- 调度算法更多样，比如 `maglev` 一致性哈希：后端扩缩容时受影响的连接最少，比 ipvs 的 `sh` 更平滑。
+
+代价是排障方式全变了：`iptables-save`、`ipvsadm -Ln` 里看不到转发规则，得改用 `cilium service list`（Service 到后端的映射）、`cilium bpf lb list`（LB 表项）、`hubble observe`（逐条流观测）；而且 eBPF 程序跑在内核态，出问题影响面比用户态进程大，升级内核或 Cilium 前要确认兼容性。
+
+不管用哪种方式，最终效果一致：从 `blog-api` 的多个 Endpoint 里挑出一个 POD 的真实 IP:端口（如 `10.244.1.15:8080`），把目标地址改写掉——iptables/ipvs 是在内核网络栈里做 **DNAT（目标地址转换）**，eBPF 的 socket 层则是在连接建立前就把目标定死。DNAT 发生时会顺带写入内核的 **conntrack 连接跟踪表**，同一连接后续的包按记录改写，回包自动反向还原，不必再查一遍规则。
 
 **第8步：到达 POD 网络（CNI）**
-改写后的包，通过集群网络插件（CNI，如 Calico、Flannel）提供的网络，跨节点路由到目标 POD 所在节点，再送进具体的容器。`blog-api` 容器里监听 8080 的进程收到请求。
+如果pod不和网关在一个节点。改写后的包，通过集群网络插件（CNI，如 Calico、Flannel、Cilium）提供的网络，跨节点路由到目标 POD 所在节点，再送进具体的容器。`blog-api` 容器里监听 8080 的进程收到请求。
 
 **第9步：应用处理并返回响应**
 `blog-api` 处理 `/api/health`，生成响应体（比如 `{"status":"ok"}`）。
 
 **第10步：响应原路返回**
-响应沿原路径回去：容器 →（CNI 网络）→ 节点 → kube-proxy 规则做反向 NAT 还原源地址 → ingress controller →（经 TLS 加密）→ 浏览器。浏览器收到 `{"status":"ok"}`，渲染或处理。
+响应沿原路径回去：容器 →（CNI 网络）→ 节点 → conntrack 连接跟踪按记录做反向 NAT 还原地址 → ingress controller →（经 TLS 加密）→ 浏览器。浏览器收到 `{"status":"ok"}`，渲染或处理。
 
 #### cert-manager：自动化证书的第三方控制器
 
