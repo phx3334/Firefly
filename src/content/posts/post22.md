@@ -13,9 +13,6 @@ lang: '中文'
 
 kubeadm部署见https://egonlin.com/?p=10762（对于Ubuntu来说默认不用networkmanager和selinux，前端防火墙命令用ufw）
 
-## 手动二进制包部署
-太复杂了，目前不做展示。
-
 ## 常用操作
 ### events和logs
 events 是 K8s 系统组件（kubelet、scheduler、controller）自动记录的"事件日志"，记录调度、拉镜像、重启、探针失败等管理层面的动作；logs 是容器里应用程序自己输出的日志。排障时先看 events 定位"卡在哪一步"，再看 logs 定位"为什么"。
@@ -612,11 +609,11 @@ curl 10.96.0.5:80          # 集群内访问 ClusterIP
 curl web:80                # 集群内用 DNS 名访问（更方便）
 ```
 #### Service 的三种类型
-| 类型              | 作用           | 访问方式                                         |
+| 类型              |  访问方式   | 使用场景  |
 | ----------------- | -------------- | ------------------------------------------------ |
-| ClusterIP（默认） | 集群内部访问   | 只能在集群内通过 ClusterIP 或 DNS 访问           |
-| NodePort          | 暴露到集群外   | 每个节点上开一个端口，`节点IP:NodePort` 即可访问 |
-| LoadBalancer      | 云平台负载均衡 | 云厂商分配公网 IP，流量经负载均衡器进来          |
+| ClusterIP（默认） | 集群内部访问或者外部客户端访问网关，网关再进行TCP连接进行访问   | 节点内部pod优先cluster-ip  |
+| NodePort          | 暴露到集群外，外部客户端不经过网关，直接在四层被节点内核劫持进行转发 | 生产很少直接使用，一般只在个人实验demo时使用 |
+| LoadBalancer      | 外部通过云平台负载均衡（CLB）再到网关 | 一般只有网关配置 |
 ```yaml
 # web-svc-nodeport.yaml：把 Service 暴露到节点端口
 apiVersion: v1
@@ -649,15 +646,71 @@ pod-a (前端) ──请求 web:80──> Service web (ClusterIP 10.96.0.5)
 - 前端 Pod 只需知道 Service 名 `web`，DNS 会自动解析成 ClusterIP
 - Service 根据 `selector: app=web` 找到后端 Pod，自动做负载均衡（轮询）
 - 后端 Pod 增减、IP 变化，Service 无感知地继续转发——这就是"服务发现"
-#### kube-proxy 的工作模式
-| 模式             | 原理                 | 特点                                                     |
-| ---------------- | -------------------- | -------------------------------------------------------- |
-| iptables（默认） | 用 iptables 规则转发 | 简单可靠，性能一般                                       |
-| ipvs             | 用内核 IPVS 模块     | 性能好、支持多种负载均衡算法（rr/wrr/lc 等），大集群推荐 |
-#### 细节知识
-- **DNS 服务发现**：集群内置 CoreDNS，任何 Service 自动获得 `服务名.命名空间.svc.cluster.local` 域名，同命名空间内直接用服务名即可
-- **Endpoints**：Service 通过 Endpoints 对象记录"当前有哪些后端 Pod IP"。`kubectl get endpoints web` 可查看
-- **无头服务（Headless Service）**：`clusterIP: None` 的 Service 不分配 ClusterIP，DNS 直接返回所有 Pod IP，配合 StatefulSet 给每个 Pod 一个稳定域名（如 `pod名.服务名`）
+
+#### 无头服务
+
+普通 Service 靠一个 ClusterIP 把所有后端"藏"在后面，客户端只知道一个虚拟 IP。可有些场景恰恰需要知道**后面到底有哪几个 Pod**——比如 MySQL 主从，从库必须连主库，不能被负载均衡到另一个实例上。无头服务（Headless Service）就是去掉虚拟 IP 的 Service。
+
+**是什么**：把 `clusterIP` 显式写成 `None`。kube-proxy 不为它生成任何转发规则；DNS 查询它时也不再返回一个虚拟 IP，而是**直接返回所有 Ready 后端 Pod 的 IP 列表**（`<Pod名>.<Service名>.<命名空间>.svc.cluster.local`: pod-ip）,普通cluster模式，后端pod是没有DNS的。
+
+```text
+普通 Service：
+客户端 --DNS 查 mysql--> 返回一个 ClusterIP（10.96.0.30）
+客户端 --连 10.96.0.30--> kube-proxy DNAT --> 随机某个 Pod
+
+无头 Service：
+客户端 --DNS 查 mysql--> 返回所有 Pod IP：[10.244.1.11, 10.244.2.12, 10.244.3.13]
+客户端 --自己挑一个直连--> Pod，不经过 kube-proxy
+```
+
+**YAML 写法**：
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+spec:
+  clusterIP: None          # 关键就这一行：去掉虚拟 IP
+  selector:
+    app: mysql
+  ports:
+  - port: 3306
+    targetPort: 3306
+```
+
+配合 StatefulSet（`serviceName: mysql`）使用后验证：
+
+```bash
+kubectl get svc mysql
+# NAME    TYPE        CLUSTER-IP   PORT(S)
+# mysql   ClusterIP   None         3306/TCP
+
+kubectl get endpoints mysql
+# NAME    ENDPOINTS                                            AGE
+# mysql   10.244.1.11:3306,10.244.2.12:3306,10.244.3.13:3306   5m
+
+# 解析服务名：得到所有 Pod 的 IP
+nslookup mysql.default.svc.cluster.local
+# Address: 10.244.1.11
+# Address: 10.244.2.12
+# Address: 10.244.3.13
+
+# 解析单个 Pod：得到某个固定实例的 IP
+nslookup mysql-0.mysql.default.svc.cluster.local
+```
+
+**什么时候用、为什么用**：
+
+- **有状态集群（StatefulSet）**：MySQL 主从、ZooKeeper、Kafka、etcd、Elasticsearch 这类每个成员有自己的身份、需要互相组网的应用。例如从库的复制配置里写主库地址 `mysql-0.mysql`——Pod 重建后 IP 变了，这个名字依然指向当前实例。这里负载均衡反而是灾难：复制语句必须连主库，被轮询到从库就出错了。
+- **客户端自己做服务发现和负载均衡**：gRPC、Kafka 客户端、各类数据库驱动。走普通 Service，客户端只看到一个 ClusterIP，感知不到实例数量和拓扑；无头服务把全部 Pod IP 交给客户端，由它按自己的策略连接（gRPC 的 round_robin、Kafka 的分区分配）。
+- **顺带少一层 NAT**：客户端拿到 Pod IP 直连，不经过 kube-proxy，conn 跟踪压力更小。但这是附带收益，核心价值还是"让客户端看到完整的后端列表"。
+
+**代价和注意点**：
+
+- 没有内置负载均衡：DNS 只负责给列表，连哪个是客户端自己的事，客户端写不好就可能一直连排第一的 IP。
+- DNS 有缓存、返回顺序也不保证，实例变化时会短暂不一致；默认只有 Ready 的 Pod 才会进 DNS 记录。
+- StatefulSet 集群首次组网时，常配 `publishNotReadyAddresses: true`，让还没就绪的 Pod 也能被解析到，否则成员互相找不到，集群永远起不来。
 
 ### 自我修复
 故障的分类：
