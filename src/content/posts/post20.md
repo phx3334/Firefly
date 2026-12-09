@@ -144,9 +144,35 @@ kube-proxy自动维护------>负载均衡（service）--------同一个应用的
                                            |
                                            |-------同一个应用的POD副本3
 ```
-至于副本的故障检测、负载均衡代理目标端点的更新均由k8s自动完成（kubelet检测pod状态汇报给
-apiserver组件，然后kube-proxy可以获取pod的状态变化，自动完成service代理目标端点的上下线）  
+至于副本的故障检测、负载均衡目标端点的更新，均由 k8s 自动完成：kubelet 检测到 Pod 状态变化后汇报给 apiserver，端点控制器据此维护 Endpoints/EndpointSlice，kube-proxy 再 watch 这些对象，完成 service 代理目标端点的上下线（详见下一小节）。  
 **注意** ：kube-proxy为pod提供的是代理服务，而不是网络，pod的网络是kubelet调用网络插件实现的  
+#### Endpoints与EndpointSlice：后端Pod IP的维护者
+
+Service 只是一份"转发规则"，它怎么知道当前该把流量转给哪几个 Pod？靠的是 **Endpoints**：一个与 Service 同名、同命名空间的对象，内容就是一组 `PodIP:Port`。Service 声明"往哪个服务转"，Endpoints 才是"当前具体往哪几个 Pod 转"的实时清单。
+
+**谁维护 Endpoints**：kube-controller-manager 里的端点控制器（endpoint-controller 管 Endpoints，endpointslice-controller 管 EndpointSlice）。它 list-watch Service 和 Pod，循环做三件事：
+1. 按 Service 的 `selector` 匹配同命名空间的 Pod；
+2. 按 Pod 的 Ready 条件过滤——就绪的进可用地址列表，未就绪的只记进 not-ready 列表（Service 配了 `publishNotReadyAddresses: true` 才一起下发）；
+3. 把结果写回 apiserver。
+
+所以 Pod 新建、删除、重启换 IP、探针失败被摘流量，最终都体现在这份地址清单里。注意分工别搞混：**kubelet 只负责汇报 Pod 状态，端点控制器负责汇总成 Endpoints/EndpointSlice，kube-proxy 只负责 watch 它并更新转发规则**。
+
+**为什么实际用的是 EndpointSlice**：Endpoints 把所有 Pod IP 塞进一个对象，规模上去后单个对象很大，任何端点变化都要全量重推。从 v1.21 起默认启用 EndpointSlice：按最多 100 个端点分片，每片带 `kubernetes.io/service-name` 标签，kube-proxy 实际 watch 的是它；Endpoints 对象只为兼容保留，新版 Kubernetes 已将其标记为废弃。
+
+验证：
+
+```bash
+kubectl get endpoints web
+# NAME   ENDPOINTS                                            AGE
+# web    10.244.1.15:8080,10.244.2.23:8080,10.244.3.7:8080   5m
+
+kubectl get endpointslice -l kubernetes.io/service-name=web
+# NAME        ADDRESSTYPE   PORTS   ENDPOINTS                            AGE
+# web-abc12   IPv4          8080    10.244.1.15,10.244.2.23,10.244.3.7   5m
+```
+
+至此这条链闭环：端点变化 → kube-proxy 更新节点上的 iptables/ipvs（或以 eBPF 方式改 map）→ 新 Pod 从这一刻起真正接流量。
+
 #### ingress资源
 
 **一、ingress 的层级定位**
@@ -398,7 +424,7 @@ k8s中有几十种Controller，这里简单罗列一些Controller
 | **Replication Controller**（副本控制器）                        | 负责为系统中的每个副本控制器对象维护正确数量的 Pod                                                                                                                                                                                                                           |
 | **Deployment Controller**（部署控制器）                          | 监听 Deployment，管理其名下的 ReplicaSet：创建新 RS、调整旧 RS 副本数实现滚动更新，回滚就是把副本指回旧 RS                                                                                                                                                                    |
 | **ReplicaSet Controller**（RS 控制器）                           | 监听 ReplicaSet，保证实际 Pod 数量始终等于 spec.replicas，多了删、少了建                                                                                                                                                                                                     |
-| **Endpoints Controller**（端点控制器）                          | 一个 Pod 的 IP+Port 对应一个 Endpoint 资源。K8s 将多个副本的 Endpoint 加入 Service 管理，这与配置 Nginx 是同样的道理；不同的是，Pod 的下线、重启等引起的 IP 地址变化（即 Endpoint 变化），都会被 K8s 监听到，然后动态更新到 Service 中，负责控制这件事的就是 Endpoint 控制器 |
+| **Endpoints Controller**（端点控制器）                          | 监听 Service 和 Pod，按 selector 与 Pod 的 Ready 状态维护 Endpoints/EndpointSlice，细节见前面「Endpoints与EndpointSlice」小节 |
 | **Service Account & Token Controllers**（服务账户和令牌控制器） | 为新的命名空间创建默认账户和 API 访问令牌                                                                                                                                                                                                                                    |
 | **ResourceQuota Controller**（资源配额控制器）                  | 确保指定的资源对象在任何时候都不会超量占用系统物理资源                                                                                                                                                                                                                       |
 | **Namespace Controller**（命名空间控制器）                      | 管理 Namespace 的生命周期                                                                                                                                                                                                                                                    |
@@ -412,7 +438,7 @@ k8s中有几十种Controller，这里简单罗列一些Controller
 | Pod             | apiserver 存对象与 status    | kubelet 监听分配给自己的 Pod，调 CRI/CNI 拉起容器                                                 |
 | Deployment      | apiserver 存期望状态         | DeploymentController 管 RS，支持滚动更新/回滚                                                     |
 | ReplicaSet      | apiserver 存期望状态         | ReplicaSetController 保证指定数量 Pod 存活                                                        |
-| Service         | apiserver 存对象             | kube-proxy 监听 Service & Endpoints，在节点生成 iptables/ipvs 规则实现负载均衡                    |
+| Service         | apiserver 存对象             | kube-proxy 监听 Service & EndpointSlice，在节点生成 iptables/ipvs 规则实现负载均衡                    |
 | ConfigMap/Secret | apiserver 存数据            | 没有控制器参与：kubelet 在 Pod 启动时把它挂载成文件或注入环境变量                                 |
 | Namespace       | apiserver 存对象             | NamespaceController 管生命周期（配额清理、删除回收）                                              |
 #### 客户端工具

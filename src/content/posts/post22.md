@@ -555,7 +555,7 @@ kubectl get pv
 Service 的定位：**给一组 Pod 提供稳定的访问入口**。Pod 的 IP 是临时的（删了重建就变），但 Service 的 IP 是稳定的——客户端只认 Service，不用关心后端 Pod 是谁、在哪、什么时候换过。
 #### Service 和 kube-proxy 的关系
 - Service 资源本身由 **API Server 管理**（创建、存储、查询都在 etcd 里）
-- Service 的**转发功能由 kube-proxy 实现**：kube-proxy 在每个节点上监听 Service/Endpoints 的变化，把"转发意图"翻译成 iptables/ipvs 规则，流量才能真正到达 Pod
+- Service 的**转发功能由 kube-proxy 实现**：kube-proxy 在每个节点上监听 Service 和 EndpointSlice 的变化，把"转发意图"翻译成 iptables/ipvs 规则，流量才能真正到达 Pod
 - 类比：Service 是"红绿灯设备"（归 API Server 管），kube-proxy 是"交警"（负责让红绿灯真正工作）
 - **kube-proxy 挂了，Service 还在但访问不通**——`kubectl get svc` 正常，curl ClusterIP 却失败
 #### Service 使用案例
@@ -737,7 +737,7 @@ nslookup mysql-0.mysql.default.svc.cluster.local
 - 2、当容器主进程已经启动了，但是服务还没有准备好，这种情况也是不健康的
 这就需要从应用层面来检查，K8S中定义了两种检查机制  
 - livenessProbe：存活检查，如果检查失败，将杀死容器，根据Pod的restartPolicy来操作
-- readinessProbe：就绪检查，如果检查失败，Kubernetes会把Pod从Service endpoints中剔除，也就是让客户流量不打到
+- readinessProbe：就绪检查，如果检查失败，Kubernetes会把Pod从Service的后端转发列表里摘掉，也就是让客户流量不打到它。
 具体的检查方式支持三种  
 - http Get：发送HTTP请求，返回 200~399 范围状态码为成功（200≤code<400 即成功）
 - exec：执行Shell命令返回状态码是0为成功

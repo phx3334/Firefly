@@ -395,21 +395,19 @@ calico 的 BGP 模式是自建机房的性能王者，但云上基本用不了�
 **能做什么**：
 
 - 网络：CNI、overlay / native routing、ENI 直通、多集群（Cluster Mesh）；
-- 安全：基于 identity 的 NetworkPolicy，支持 L3/L4 和 L7（HTTP / gRPC / Kafka），可做透明加密（WireGuard / IPsec）；
+- 安全：基于 identity 的 NetworkPolicy，支持 L3/L4 和 L7，可做透明加密；
 - 服务：eBPF 替代 kube-proxy，支持 DSR、XDP 加速；
 - 可观测：Hubble 提供实时流量、策略裁决和 metrics；
 - 服务网格：Cilium Service Mesh 可选，不一定非要上 Istio。
 
 **和传统 CNI 的根本区别**：传统 CNI 用内核现成的网桥、路由、iptables 拼装转发逻辑；Cilium 用 eBPF 程序挂到网络栈钩子上执行转发和策略，规则存在 BPF Map 里，查找是 O(1)。以及一套新的心智模型。官方定义和最新能力以 [Cilium 官方文档](https://docs.cilium.io/) 为准。
 
-#### eBPF 是什么
-
-eBPF（extended Berkeley Packet Filter）是内核里的一台**字节码虚拟机**：把验证过的程序加载进内核，挂到网络栈的固定钩子（收包、发包、socket 层）上执行，可以在内核态直接完成**过滤、转发、改写、监控**——不用改内核源码、不用写内核模块。可以理解为"给内核做 JIT 编程"：
+#### eBPF带给cilium的能力
 
 - 传统 CNI：需求固定 → 用内核已有的 iptables / 路由 / 隧道模块**拼装**转发逻辑；
 - Cilium：需求任意 → Agent 把需求**编译成 eBPF 程序**，注入内核网络栈的关键路径，数据包在内核态一路被"程序化"处理。
 
-这个差异带来几个质变：eBPF 程序运行在内核态，没有 iptables 那种逐规则遍历；很多路径直接绕过 netfilter，socket 层就能完成转发；还能看到 L7（HTTP 路径、gRPC 方法）——这是 iptables 做不到的。
+这个差异带来几个质变：eBPF 程序运行在内核态，没有 iptables 那种逐规则遍历；很多路径直接绕过 netfilter，socket 层就能完成转发；还能看到 L7（HTTP 路径、gRPC 方法）。
 
 #### 架构与组件
 
@@ -471,24 +469,11 @@ Service 这一层也一样：Cilium 连劫持规则都不写，ClusterIP 只是 
 
 **缺点**：
 
-- 内核版本门槛随版本水涨船高：早期要求 4.19+，当前 stable 已要求 ≥5.10，以官方 system requirements 为准；
+- 内核版本要求高
 - 学习曲线陡峭：eBPF、BPF Map、identity 一套新心智模型；排障要用 bpftool / cilium-cli / Hubble，传统 tcpdump 只能看到表层；
 - 资源消耗：每节点 Agent 常驻 + 编译 BPF 程序的 CPU 开销，小集群上收益不明显。
 
 **怎么选**：普通业务、追求稳 → calico（成熟、策略够用）；云原生深度玩家、微服务安全治理、大规模高性能诉求 → Cilium。趋势上 Cilium 是明确的下一代方向，但落地前先确认内核版本和团队学习成本。
-
-### 云厂商 CNI：省事，但绑定云
-
-| CNI | 云 | 模式 | 特点 |
-| --- | --- | --- | --- |
-| Terway | 阿里云 | ENI 直通 / 混合 | Pod 用 ENI 或辅助 IP，支持 NetworkPolicy（仅共享 ENI 模式，独占 ENI 直通不支持），性能好 |
-| VPC CNI | AWS | ENI 辅助 IP | Pod IP 即 VPC IP，配合 Security Groups for Pods |
-| Azure CNI | Azure | 子网直通 / overlay | 与 Azure 网络深度集成 |
-| GKE Dataplane V2 | GCP | eBPF（cilium） | 托管 kube-proxy 替代与可观测性 |
-
-选型一句话：**要可移植、要自建也能跑 → calico；要极致性能和可观测、团队能吃下 eBPF → cilium；已经在某朵云上、追求省心和网络性能 → 云厂商 CNI；只想快速跑起来 → flannel，但别指望策略。**
-
-> 无论选哪个，MTU 都要单独确认：VPC 底层一般 1500，VXLAN 后 Pod 设 1450，IP-in-IP 后设 1480，ENI 直通保持 1500。配错的典型症状是**小请求正常、大文件或 TLS 握手卡死**。
 
 ## Service 与南北向入口
 
@@ -515,15 +500,6 @@ iptables 模式下，每个新连接的首包都要从 `KUBE-SERVICES` 链第 1 
 IPVS 换成内核哈希表：每个 Service 是一个虚拟服务，每个后端是一个 real server，按 `ClusterIP:Port` 哈希直接命中，O(1)；调度算法有 rr（轮询）、lc（最少连接）、sh（源地址哈希）等 10+ 种。**DNAT 只发生在连接的第一个包**，后续包和回包靠 conntrack 转换；剩下的全是 iptables 的活——MASQUERADE（SNAT，外部访问 NodePort、hairpin 场景）、filter 放行、配合 ipset 的跳转规则、NetworkPolicy；没有 iptables，IPVS 模式跑不完整，两者是配合不是替代。`ipvsadm` 和 kube-proxy 只是用户态工具，真正干活的是内核的 `ip_vs`、`ip_vs_rr`、`nf_conntrack` 等模块。**时效性提示**：kube-proxy 的 IPVS 模式已被官方标注弃用（v1.35 起 Deprecated，v1.40 默认禁用、v1.43 移除），新部署应选 nftables 模式；这里保留 IPVS 是因为它最清楚地解释了"哈希查找 + conntrack"的原理。
 
 kube-proxy 和 CNI 是两个独立层次：把 calico 换成 flannel VXLAN，IPVS 的 DNAT 逻辑一字不变，只是"DNAT 之后怎么送到后端"从 BGP 直路由变成走隧道。
-
-### 云上暴露服务：NodePort、LoadBalancer 与 Ingress
-
-| 方式 | 入口 | 适用 | 关键点 |
-| --- | --- | --- | --- |
-| ClusterIP | 集群内 | 服务间调用 | 跨集群不可达 |
-| NodePort | 节点 IP:30000-32767 | 临时调试、自建 LB 后端 | 端口范围固定，暴露面大，生产少用 |
-| LoadBalancer | 云 CLB / NLB（公网型自带公网地址，私网型纯内网） | 生产南北向入口 | 每个 Service 一个 LB，数量和费用要控制 |
-| Ingress / Gateway | 一个 LB + 七层路由 | 多域名、多服务共享入口 | TLS 卸载、限流、WAF 都在这一层 |
 
 ### CLB 的本质：分布式软件转发服务，不是一台机器
 
