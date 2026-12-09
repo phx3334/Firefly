@@ -60,6 +60,17 @@ THP是透明大页，平时还是普通 4KB 小页,内核后台线程扫着扫�
 
 
 ## 网络协议栈
+### socket 对象
+- **不只是缓冲区**：socket 是内核里的一个完整对象——`struct socket` 加上协议相关的 `struct sock`，绑着 fd、五元组、连接状态、收发队列、socket 选项、等待队列和错误状态；发送/接收缓冲只是其中两个队列字段。
+- **生命周期与 orphan**：`close()` 只减引用计数，若内核还在收尾（未发完的数据、被其他结构引用），socket 会进入 orphan 状态继续存活。`ss -s` 看 orphan 数量，`/proc/net/sockstat` 看各协议的 socket 数和内存占用；orphan 堆积会报 `Out of socket memory`，表现为**建不了新连接，但 free 看着还有内存**。
+- **内存记账**：单个 socket 用 `ss -m` 看 skmem（接收/发送队列各占多少），全局受 `tcp_mem` 三档水位控制（低于 low 正常、到 pressure 开始回收、超过 high 丢包），`tcp_rmem`/`tcp_wmem` 管单个连接的默认值与上下限。回答"内存去哪了""send 为什么阻塞"都看这里。
+- **常用选项**：
+  - `SO_REUSEADDR`：TIME_WAIT 期间还能重新 bind 同一地址，服务重启不报 `address already in use`；
+  - `SO_REUSEPORT`：多个进程各自 listen 同一端口，内核按四元组哈希分流，Nginx/Envoy 多 worker 的基础；
+  - `TCP_NODELAY`：关掉 Nagle，避免小包 + 延迟 ACK 拼出来的 40ms 延迟；
+  - `SO_KEEPALIVE`：开启内核保活探测，周期由 `tcp_keepalive_time/intvl/probes` 决定。
+- **Unix domain socket**：本机进程间通信，不经过 TCP/IP 协议栈，kubelet ↔ containerd、Docker daemon、systemd 全走它，比 loopback TCP 少一层协议处理。
+- **UDP 的差异**：无连接、无重传、无流控，接收缓冲满了直接丢，`netstat -su` 的 `RcvbufErrors`/`SndbufErrors` 就是它；没有 TIME_WAIT 和 TCP 那套状态机。
 ### socket 缓冲
 - **sk_buff**：内核里每个数据包的结构体，从应用到网卡整条路径上只被传递、就地加/剥协议头（不每层拷贝），省内存拷贝。
 - **发送缓冲 wmem**：`send()` 把数据放进发送缓冲（内核内存）→ TCP 负责分段/重传/拥塞控制再发网卡；缓冲满（对端 ACK 慢/拥塞）→ `send()` 阻塞或返回 EAGAIN。
@@ -70,11 +81,30 @@ THP是透明大页，平时还是普通 4KB 小页,内核后台线程扫着扫�
 - **TIME_WAIT（2MSL）**：主动关闭方最后发 ACK 后进入，等 2 倍报文最大生存时间（默认 60s）才释放，确保最后 ACK 到达、旧报文消亡。危害：高并发短连接（压测、微服务互调）堆积大量 TIME_WAIT
 - **CLOSE_WAIT（连接泄漏关键）**：被动关闭方收到对端 FIN、自己还没发 FIN 时处于此态，卡着说明本端应用没调 `close()`（代码 bug / 连接池没释放）。CLOSE_WAIT 一直涨=连接泄漏，最终 fd 耗尽。
 - 补充：**SYN_RECV** 半连接多→可能 SYN flood；**ESTABLISHED** 异常多→连接没及时释放。
+### TCP 重传、拥塞与 keepalive
+- **cwnd 与 rwnd**：rwnd 是接收方通告的"我还能收多少"（流控，防接收方被淹）；cwnd 是发送方维护的"网络还能塞多少"（拥塞控制，防网络被淹）。实际可发窗口 = `min(cwnd, rwnd)`，前面只讲了 rwnd 这一半。
+- **重传**：RTO 超时重传、收到 3 个重复 ACK 触发快速重传、SACK 告诉对端缺了哪段避免全量重传。偶发超时先看 `nstat -az | grep -i retrans` 的重传率，再用 `ss -ti` 看单条连接的 rtt、cwnd、retrans。
+- **拥塞算法**：默认 CUBIC；高丢包、长肥链路可以评估 BBR，通过 `net.ipv4.tcp_congestion_control` 切换。
+- **keepalive 与中间设备**：内核 keepalive 默认 7200s 才发第一个探测，管不了分钟级故障，真正保活靠应用层心跳。链路中间有 LB/NAT 时，空闲连接会被中间设备按自己的 idle timeout 静默清掉，两端却都以为连接还在——表现为**偶发 connection reset / 请求超时**。对策：心跳间隔小于中间设备超时，或调小 `tcp_keepalive_time/intvl/probes`。
+- **端口耗尽**：主动发起连接要占一个临时端口（`ip_local_port_range`，常见 32768~60999），断开的连接还会被 TIME_WAIT 占 60s。短连接风暴先看 `ss -s` 的 timewait 数，别上来就调 `tcp_tw_reuse`：它只对主动连接方有效、依赖 timestamps；`tcp_tw_recycle` 已在内核 4.12 删除。
 ### backlog
 - **两个队列**：服务端 `listen()` 后内核为监听 socket 维护两个队列——**半连接队列**（收到 SYN、三次握手未完成，大小由 `tcp_max_syn_backlog` 控制）和**全连接队列**（握手完成、等应用 `accept()` 取走，大小 = min(应用传的 backlog, `net.core.somaxconn`)。
 - **溢出后果**：全连接队列满时新完成的握手连接被丢弃（`tcp_abort_on_overflow=0` 默认静默丢，客户端重传 SYN；=1 则直接 RST）→ 业务表现为**连接偶发超时/失败，但 CPU 内存都正常**，根因往往是应用 accept 慢（卡慢查询、GC、事件循环阻塞）。
 - **半连接队列**：被 SYN flood 塞满 → 后续 SYN 全丢；内核靠 `tcp_syncookies=1` 应对：不进队列、用带cookie的 SYN-ACK 直接应答。
 - **排查**：`ss -lnt` 看 Recv-Q（当前全连接队列堆积数）/Send-Q（队列上限），Recv-Q 持续 >0 就是 accept 跟不上，调大 somaxconn/应用 backlog 治标，优化应用 accept 治本。
+### 收包路径与丢包观测
+一个包从网卡到应用要经过多个环节，任何一环处理不过来就丢在那里：
+```text
+网卡收包 → 硬中断 → 软中断 / NAPI → 协议栈 → socket 接收队列 → recv()
+                          │               │             │
+                          └ budget 耗尽   └ backlog 满  └ rmem 满
+```
+- **多队列与分流**：网卡多队列（RSS）按哈希把包分到不同 CPU；RPS 用软件模拟多队列，让单队列网卡也能多核处理；RFS 让包落到应用所在 CPU。中断/软中断都压在单核时，`ksoftirqd` 会先把一个核打满。
+- **先看计数器，再调参数**：
+  - `/proc/net/softnet_stat`：第二列是 backlog 丢弃（`netdev_max_backlog` 溢出），第三列 `time_squeeze` 是软中断达到预算上限、没处理完的次数；
+  - `nstat -az` / `netstat -s`：`TCPBacklogDrop`（socket 接收队列满丢包）、`ListenOverflows` / `ListenDrops`（accept 队列满）、`TCPRetransSegs`（重传）、`RcvbufErrors`（UDP 接收缓冲满）；
+  - `ss -lnt` 看 accept 队列堆积，`ss -m` 看单个 socket 队列占用。
+- **定位顺序**：先确认哪个计数在涨，再决定是调 backlog / somaxconn / socket 缓冲，还是回去优化应用 accept、read 的速度。调内核参数永远只能治标。
 ### conntrack
 - **是什么**：内核 netfilter 的**连接追踪表**——每条经过本机的连接（TCP/UDP/ICMP 都算）记一条表项，记录"这条连接的两个方向各自长什么样"。**它本身不做任何转发，只是登记处**；NAT、iptables 有状态匹配、K8s Service 转发全依赖它。
 - **表项记什么**：每条 = 一个"连接五元组 + 状态 + NAT 映射"。例：
@@ -88,9 +118,11 @@ THP是透明大页，平时还是普通 4KB 小页,内核后台线程扫着扫�
   2. **有状态匹配**：`iptables -A INPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT` 一条规则放行所有已有连接的回包——不用为回程写第二份规则，防火墙规则量减半
 - **坑**：表容量 `nf_conntrack_max` 有限（默认按内存估算，如 262144），**每条连接占一条、正常挥手断开会等待`TIME_WAIT`后才释放**——established 超时默认竟长达 5 天，高并发短连接场景下表会被撑满；表满后**新连接直接丢**（dmesg 报 `table full, dropping packet`）→ 新建连接失败/偶发超时。SNAT 网关、K8s 节点（Service 转发每条连接都进表）最易翻车。排查：`conntrack -C` 对比 count 和 max；解法：调大 `nf_conntrack_max`、调低 established 超时    
 **排障场景**
-- 偶发超时 → 看重传、看 backlog 溢出。  
-- 大量 TIME_WAIT → 短连接风暴，调 tcp_tw_reuse/长连接/端口范围。  
-- 新连接失败 → conntrack 表满。  
+- 偶发超时 → 先看重传率（`nstat`），再看 backlog 溢出。  
+- 偶发丢包 → `nstat` / `softnet_stat` 定位丢在 backlog、accept 队列还是 socket 缓冲。  
+- 大量 TIME_WAIT → 短连接风暴，先查端口耗尽，再考虑长连接/端口范围。  
+- 新连接失败 → 先排除 conntrack 表满，再看 orphan socket 与 `tcp_mem` 水位。  
+- 连接偶发 reset → 查 keepalive 与中间 LB/NAT 的 idle timeout 是否匹配。  
 
 ## 系统调用与态切换
 **核心概念**

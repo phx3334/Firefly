@@ -30,7 +30,17 @@ bpftrace -e 'tracepoint:exceptions:page_fault_user { @[comm] = count(); }'
 bpftrace -e 'tracepoint:sched:sched_process_exec
     { printf("%s -> %s\n", comm, str(args->filename)); }'
 ```
-> 速查语法：`tracepoint:` 用内核预埋的静态探针（稳定，推荐优先用）；`kprobe:` 动态挂任意内核函数（灵活但随内核版本可能失效）。`@变量` 是 eBPF Map，进程退出（Ctrl-C）时自动打印聚合值；`comm` 是进程名，`args->xxx` 取 tracepoint 的参数。
+
+#### 为什么 tcpdump 只能看到表层
+
+tcpdump 的观测方式是"在协议栈的某个位置旁路复制一份报文"，它能回答"线上跑了什么字节"，回答不了"内核为什么这么处理这个包"：
+
+- **看不到被提前丢弃的包**：XDP 层就丢掉（DDoS 清洗）、conntrack 表满被 netfilter 丢掉——这些包根本到不了 tcpdump 的抓包点，抓包里一片安静，但用户侧已经在超时。bpftrace 挂 `kfree_skb` tracepoint 就能直接看到"在哪个位置、因为什么原因丢"。
+- **只有报文，没有内核上下文**：tcpdump 看得到五元组，看不到这个包属于哪个 socket、哪个 cgroup、哪个 Pod；eBPF 能顺着 `sk_buff` 取到 socket、netns、进程等关联信息。
+- **加密后只剩密文**：抓 HTTPS 只能看到 TLS 记录，bpftrace 用 uprobe 挂在 `SSL_read` / `SSL_write` 上，就能在加密前拿到明文请求。
+- **观测范围只有网络**：tcpdump 不看系统调用、线程调度、文件 IO；bpftrace 可以同时挂 sched、syscalls、vfs 等钩子，把一条请求从 socket 到磁盘串起来。
+
+一句话：tcpdump 看的是**报文本身**（结果），bpftrace 看的是**内核处理报文的过程**（原因）。
 
 ## eBPF的实现细节
 
@@ -81,7 +91,7 @@ bpftrace -e 'tracepoint:sched:sched_process_exec
 举个例子：统计每个进程的系统调用耗时。用一个 Hash Map，以 PID 为 key，value 存时间戳和累计耗时；kprobe 挂在系统调用入口记录时间，kretprobe 处计算差值累加写回。用户态程序每秒读一次 Map，就得到了"每进程系统调用耗时 Top N"——整个过程应用毫无感知。
 
 ### XDP
-XDP（eXpress Data Path）不是一个独立机制，而是 **eBPF 的一个挂载点：网卡驱动收到包之后、进入内核协议栈之前(即分配协议栈的核心数据结构 skb 之前)**。这是内核里最早能碰到包的位置，所以性能天花板最高。
+XDP（eXpress Data Path）是 **eBPF 的一个挂载点：网卡驱动收到包之后、进入内核协议栈之前(即分配协议栈的核心数据结构 skb 之前)**。这是内核里最早能碰到包的位置，所以性能天花板最高。
 
 处理模型很简单：一个包到达，挂载到 XDP 的 eBPF 程序拿到"原始包帧头 + 少量元数据"，直接解析并决定去向，通过返回值告诉驱动：
 
