@@ -405,35 +405,18 @@ server = "https://harbor.corp.local/dockerhub-proxy"
 #### Bridge模式（默认）
 - Docker 创建虚拟网桥（虚拟交换机） `docker0`，每个容器分配一对 veth 虚拟网卡：一端是容器内 `eth0`（分配 IP），另一端连上 `docker0`。
 - **容器间通信**：经 docker0 二层直接互访，速度快。
-- **访问外网**：经 iptables/nftables NAT把容器 IP 伪装成宿主机 IP。
+- **访问外网**：经SNAT把容器 IP 伪装成宿主机 IP。
 - **暴露服务**：`-p 8080:80` 用 DNAT 把宿主机端口转发到容器。
 - 优点：隔离好、可自定义网段；缺点：多一层转发，性能略低。
-- **补充**：
+  
+  **虚拟网桥是什么**： 是 Linux 内核里的一个对象模拟二层交换机，工作在数据链路层，按 MAC 转发以太网帧，不看 IP。可以接入多个veth，内部维护（mac地址->veth）
   **veth 是什么**：veth pair = 一对连在一起的虚拟网卡，可看作一根"虚拟网线"，一端收的包必然从另一端出。Docker 为每个容器创建一对：宿主机侧叫 `veth+随机编号`（插在 docker0 上），容器侧叫 `eth0`。**同一根网线的两头，MAC 地址相同**。
-  ```bash
-  # 宿主机看 veth 接口
-  ip link                    # veth9a2b3c4d@if3  ← @if3 是容器侧 eth0 的编号
-  # 容器里找对端 veth 编号（sysfs，无需 ip 命令）
-  cat /sys/class/net/eth0/iflink   # 12345（宿主机上 veth 的接口编号）
-  # 宿主机按编号反查接口名
-  ip -o link | awk -F'[ :]+' '$2==12345{print $2}'   # veth9a2b3c4d
-  ```
+
   **数据包传递过程**：
   ```
   ① 容器A访问容器B：A进程 → A的eth0 → 虚拟网线 → vethA → docker0查转发表 → vethB → 网线 → B的eth0 → B进程
   ② 容器访问外网：容器 → eth0 → veth → docker0 → iptables NAT(MASQUERADE，源IP伪装成宿主机IP) → 物理网卡 → 外网
   ③ 外部访问容器(-p 8080:80)：外部 → 宿主机:8080 → DNAT(目标改写成172.17.0.x:80) → docker0 → veth → eth0 → 容器
-  ```
-  **tcpdump 抓包位置选择**：
-  ```bash
-  # 容器内抓 eth0（NAT 前，原始目标地址）——但精简镜像常无 tcpdump
-  # 宿主机抓对应 veth（效果等同容器内，不用进容器）
-  VETH=$(ip -o link | awk -F'[ :]+' '$2==$(cat /sys/class/net/eth0/iflink){print $2}')
-  sudo tcpdump -i $VETH -nn
-  # 宿主机抓 docker0：看到所有容器间流量；In=容器发出的包，Out=发给容器的包
-  sudo tcpdump -i docker0 -nn
-  # 宿主机抓物理网卡：看到 NAT 后流量（源 IP 已是宿主机 IP）
-  sudo tcpdump -i eth0 -nn
   ```
   > 要点：NAT 前后源 IP 不同，想看清容器原始请求抓 veth/docker0，想确认外网链路抓物理网卡。
 #### container模式
@@ -444,7 +427,6 @@ server = "https://harbor.corp.local/dockerhub-proxy"
 #### host模式
 - 容器**直接使用宿主机网络命名空间**：没有独立 IP，直接用宿主机 IP 和端口。
 - 优点：性能最好，无网桥/NAT 转发开销；缺点：端口易与宿主机冲突，隔离性最差。
-- 命令：`--network host`
 
 ### dockerfile编写
 ```Dockerfile

@@ -12,33 +12,13 @@ lang: '中文'
 
 ## 先立主线：云上 k8s 网络要管什么
 
-上云之后，物理交换机、VLAN、BGP 这些手段基本用不上了，但网络问题只会更多：网段规划、ENI 配额、安全组、跨 VPC、出网、策略治理，每一项都直接决定集群能不能稳定扩容。
-
-全文按一条主线走：**地址 → 连通（含跨 VPC）→ 入口 → 出网 → 隔离治理**。自建机房的 VLAN/VXLAN/BGP 原理保留，但只作为理解云上数据面的对照，不占主线。
-
 任何网络问题最终都能归到四条流量路径：**Pod → Pod**（同节点 / 跨节点）、**Pod → Service**（ClusterIP DNAT）、**Pod → 公网**（NAT / EIP 出站）、**外部 → Pod**（NodePort / LB / Ingress 入口）。后面的章节就是按这四条路径展开，再叠加跨 VPC 和治理。
-
-### 分层地图：出了问题先找谁
-
-| 层 | 谁负责 | 出问题先看 |
-| --- | --- | --- |
-| VPC 底座 | 云平台 + 公司网络组 | 子网、VPC 路由表、安全组 / ACL、NAT / EIP |
-| 节点网络 | 云平台 + 运维 | 节点 ENI、安全组、MTU |
-| Pod 数据面 | CNI（Terway / flannel / calico / cilium） | CNI 状态、Pod 网段、隧道 / ENI 配额 |
-| Service 与入口 | kube-proxy / cilium + 云 LB + Ingress | Endpoints、DNAT、SLB 后端与健康检查 |
-| 出口与 DNS | NAT / EIP + CoreDNS / PrivateZone | 出网策略、NAT 带宽、DNS 解析 |
-| 隔离治理 | 安全组 + NetworkPolicy + 租户模型 | 策略是否被 CNI 支持、selector、方向 |
-| 可观测 / 成本 | flow log / Hubble / 账单 | 跨 AZ 流量、NAT 处理费、LB 规格 |
-
-出问题时按这张表从 Pod 内往外走，逐层确认，不要一上来就抓包。
 
 ### 云上的三个硬约束
 
-先记住这三条，后面所有选型都是它们的推论：
-
 1. **VPC 是三层网络，没有大二层**：没有广播 / 组播，VLAN、免费 ARP 探测这类玩法不可用，ARP 广播出不了 vSwitch；
 2. **VPC 路由表只认"网段 → ENI / 网关"**：不能把单个 Pod IP 或 PodCIDR 指向某台节点。这是 calico BGP 模式上云失效的根本原因，云上跨节点只剩两条路——overlay 封装或 ENI 直通；
-3. **地址是全局稀缺资源**：VPC、vSwitch、Pod、Service 四段地址两两不能重叠，ENI 直通模式下 Pod 直接消耗 vSwitch 地址，配额和容量必须提前算。
+3. **地址是全局稀缺资源**：VPC、vSwitch、Pod、Service 四段地址两两不能重叠，ENI 直通模式下 Pod 直接消耗 vSwitch 地址。
 
 > 典型事故：两个集群都用了 CNI 默认的 `10.244.0.0/16`，平时各自相安无事；某天业务要用 CEN 打通，路由直接冲突，只能重建其中一个集群的网络。多集群规划时，Pod/Service 网段必须像 VPC 一样统一分配。
 
@@ -81,7 +61,7 @@ Service 网段：10.96.0.0/12             ← 虚拟 IP，不落在任何 vSwitc
 | B 类 | 前 2 位是 10（128~191 开头） | /16 | 65534 |
 | C 类 | 前 3 位是 110（192~223 开头） | /24 | 254 |
 
-这种"一刀切"带来三个问题：地址大量浪费（要 300 个 IP，C 类不够、B 类一次给 6.5 万个）、子网粒度太粗（局域网只能选 /24，点对点链路也要占一整段）、路由表爆炸（C 类零散发放，一个网段一条路由）。
+这种"一刀切"带来三个问题：地址大量浪费（要 300 个 IP，C 类不够、B 类一次给 6.5 万个）
 
 CIDR（Classless Inter-Domain Routing）把"类别"彻底扔掉：地址 = **网络前缀 + 主机位**，前缀长度任意（/13、/22、/27 都行）。它同时解决两个方向的问题：
 
@@ -109,17 +89,6 @@ CIDR（Classless Inter-Domain Routing）把"类别"彻底扔掉：地址 = **网
 
 计算公式：可用主机数 = `2^(32-前缀) - 2`（减去网络地址和广播地址）。
 
-IPv6（128 bit）生来就是无类的，习惯按 16 bit 对齐划分：
-
-| 前缀 | 含义 |
-| --- | --- |
-| /128 | 单个地址 |
-| /64 | 一个标准子网（前 64 位网络位、后 64 位接口标识） |
-| /48 | 一个站点（含 65536 个 /64 子网） |
-| /32 | 运营商一级的分配单位 |
-
-地址多到一个 /64 就有 2^64 个地址（比整个 IPv4 还多），不需要抠着用。例如运营商给企业分 `2001:db8:1::/48`，企业内部切出 `2001:db8:1:1::/64`、`2001:db8:1:2::/64`...每个 VLAN 一个 /64；运营商再把这些客户的 /48 聚合到自己 /32 下对外宣告。
-
 ### 云上真正要规划的五段地址
 
 | 网段 | 典型值 | 谁分配 | 规划要点 |
@@ -128,7 +97,6 @@ IPv6（128 bit）生来就是无类的，习惯按 16 bit 对齐划分：
 | vSwitch（节点） | 10.0.1.0/24 每 AZ 一个 | 网络组 | 按 AZ 切分；ENI 模式下还要给 Pod 留地址 |
 | Pod CIDR | 172.20.0.0/16 | 集群 / CNI | overlay 模式独立规划；ENI 模式从 vSwitch 分配，不再单独占一段 |
 | Service CIDR | 10.96.0.0/12（kubeadm 默认） | 集群 | 纯虚拟地址，不落在任何网卡；创建后不可改 |
-| 链路本地 | 169.254.0.0/16 | 系统 | calico 网关、云元数据服务占用，禁止规划进业务网段 |
 
 Pod CIDR 还会再按节点切一层：
 
@@ -152,9 +120,7 @@ Pod CIDR 还会再按节点切一层：
 - overlay：每节点一个 /24 就够，Pod CIDR 用 /16 可以支撑 256 个节点子网，留足余量；
 - ENI 直通：假设单节点规格支持 2 张 ENI、每张 10 个可用辅助 IP（实际还要扣掉系统占用），约 20 个 Pod；100 台节点需要约 2000 个地址，一个 /20 的 vSwitch（4091 个可用地址）够用，但必须先确认**单节点 ENI / IP 配额**能撑到 20，否则加节点也扩不出 Pod。
 
-规划顺序固定为：先定 VPC（避开 IDC 和其他 VPC）→ 按 AZ 切 vSwitch → 选 CNI 模式再定 Pod 段 → Service 段避开以上所有 → 全部登记到 IPAM / CMDB，禁止手工分配。
-
-云上比自建机房更严格：VPC 网段往往由公司网络组定死，Pod / Service 只能在剩余空间里规划。
+规划顺序固定为：先定 VPC→ 按 AZ 切 vSwitch → 选 CNI 模式再定 Pod 段 → Service 段避开以上所有 → 全部登记到 IPAM(IP地址管理)/CMDB(配置管理数据库)，禁止手工分配。
 
 四个高频坑：
 
@@ -175,7 +141,7 @@ Pod CIDR 还会再按节点切一层：
 | CRI（containerd） | 创建容器，先创建 Pause 沙箱 |
 | CNI 插件 | 把 Pause 的网络命名空间"配好网" |
 
-先起 Pause（infra 容器）的唯一目的是**持有 netns**：Pod 内所有业务容器加入它的 netns，共享 IP 和端口，`localhost` 直接互通；业务容器重启网络不用重配；Pause 死了才算 Pod 真死（重启 Pause 等于重启整个 Pod）。
+先起 Pause 容器的唯一目的是**持有 netns**：Pod 内所有业务容器加入它的 netns，共享 IP 和端口，`localhost` 直接互通；业务容器重启网络不用重配；Pause 死了才算 Pod 真死（重启 Pause 等于重启整个 Pod）。
 
 ```text
 kubelet watch 到 Pod 调度到本节点
@@ -187,19 +153,17 @@ kubelet 读 /etc/cni/net.d/*.conflist，决定用哪个 CNI、从哪个网段分
 调 CNI 插件（/opt/cni/bin/ 下的 bridge、flannel 等二进制）：
   1. 创建一对 veth
   2. 一端留在宿主机（插网桥或直接挂路由），另一端塞进 Pause 的 netns 改名 eth0
-  3. IPAM 从本节点 Pod 网段分一个 IP 配到 eth0
-  4. 容器内写默认路由，网关指向网桥或链路本地地址
+  3. IPAM（CNI插件的一个模块） 从本节点 Pod 网段分一个 IP 配到 eth0
+  4. 容器内写默认路由，网关指向网桥
   ▼
 Pod 网络就绪 → 启动业务容器，逐个加入 Pause 的 netns
 ```
-
-kubelet 自己不碰网络，只按 CNI 标准调插件——所以换 CNI 不用动 kubelet。
 
 ### 同节点：网桥还是 veth 直连
 
 节点内部没有物理网络的事，全在宿主机内核完成，只有两种做法：
 
-- **网桥模式（flannel 的 cni0）**：所有 Pod 的 veth 对端插进同一个 Linux 网桥，同节点互访是二层转发（查 MAC 表）。cni0 有 IP，是 Pod 的网关，节点内存在二层广播域（有 ARP）；
+- **网桥模式（flannel 的 cni0）**：所有 Pod 的 veth 对端插进同一个 Linux 网桥，同节点互访是二层转发（查 MAC 表,可以进行ARP）。cni0 有 IP，是 Pod 的网关.
 - **veth 直连模式（calico）**：不建网桥，每个 Pod 的 veth 对端（caliXXX）直接挂在宿主机，宿主机为每个 Pod 写一条 /32 直连路由。同节点互访是三层路由转发，没有二层广播域。
 
 这两种在自建和云上完全一样——云上节点内部同样是宿主机内核转发，和 VPC 无关。
@@ -455,8 +419,6 @@ node2 入站：lxc-yyy 的 BPF 程序（ingress）再做一次策略检查 → �
 | 策略执行 | 无 | iptables 链（O(n)） | **BPF Map 哈希查找（O(1)）** |
 | L7 能力 | 无 | 无 | 有（socket 层 hook，可看 HTTP 语义） |
 
-Service 这一层也一样：Cilium 连劫持规则都不写，ClusterIP 只是 BPF Map 里的一个 key，既不需要 kube-ipvs0，也没有 KUBE 规则链。
-
 #### 优缺点
 
 **优点**：
@@ -483,22 +445,6 @@ Service 这一层也一样：Cilium 连劫持规则都不写，ClusterIP 只是 
 控制面跑在用户态：BGP 协议本身内核不认识，是 BIRD / gobgp 算好路由再写进内核；flanneld、calico、cilium-agent、kube-proxy 也都是用户态进程，负责把期望状态翻译成内核表项，自己不转发包。
 
 分清这条线，排障时就知道该看"内核表"还是"用户态进程日志"。
-
-### Service 的本质：一个从不落在网卡上的虚拟地址
-
-ClusterIP 不属于任何网卡、任何主机，它只是"被劫持的目的地址"。三种实现，同一个本质：
-
-| 实现 | 存放位置 | 查找复杂度 | 说明 |
-| --- | --- | --- | --- |
-| iptables | KUBE-SERVICES 等规则链 | O(n)，逐条匹配 | Service 多了规则爆炸，每个新连接首包都要遍历 |
-| IPVS | 内核哈希表 + kube-ipvs0 哑网卡 | O(1) | 支持 rr / lc / sh 等 10+ 调度算法 |
-| cilium eBPF | BPF Map | O(1) | socket 层 `connect()` 时改写，包还没发出去就完成 DNAT |
-
-iptables 模式下，每个新连接的首包都要从 `KUBE-SERVICES` 链第 1 条开始逐条匹配，复杂度 O(n)；Service 一多规则就爆炸（1000 个 Service × 10 个后端 ≈ 上万条规则），负载均衡也只有随机概率一种。
-
-IPVS 换成内核哈希表：每个 Service 是一个虚拟服务，每个后端是一个 real server，按 `ClusterIP:Port` 哈希直接命中，O(1)；调度算法有 rr（轮询）、lc（最少连接）、sh（源地址哈希）等 10+ 种。**DNAT 只发生在连接的第一个包**，后续包和回包靠 conntrack 转换；剩下的全是 iptables 的活——MASQUERADE（SNAT，外部访问 NodePort、hairpin 场景）、filter 放行、配合 ipset 的跳转规则、NetworkPolicy；没有 iptables，IPVS 模式跑不完整，两者是配合不是替代。`ipvsadm` 和 kube-proxy 只是用户态工具，真正干活的是内核的 `ip_vs`、`ip_vs_rr`、`nf_conntrack` 等模块。**时效性提示**：kube-proxy 的 IPVS 模式已被官方标注弃用（v1.35 起 Deprecated，v1.40 默认禁用、v1.43 移除），新部署应选 nftables 模式；这里保留 IPVS 是因为它最清楚地解释了"哈希查找 + conntrack"的原理。
-
-kube-proxy 和 CNI 是两个独立层次：把 calico 换成 flannel VXLAN，IPVS 的 DNAT 逻辑一字不变，只是"DNAT 之后怎么送到后端"从 BGP 直路由变成走隧道。
 
 ### CLB 的本质：分布式软件转发服务，不是一台机器
 
@@ -549,33 +495,28 @@ kubelet / kubectl / CI-CD（VPC 内直连，或本地经 VPN / 专线进来）
 
 链路长，排障按段切：DNS 解析对不对 → CLB 健康检查和安全组 → NodePort 通不通 → Service Endpoints 里有没有 Pod。
 
-**externalTrafficPolicy** 是云上最容易踩的坑：
+### externalTrafficPolicy是云上最容易踩的坑
+`externalTrafficPolicy` 控制外部流量进入节点后的转发策略，只有`Nodeport`和`LoadBalancer`才生效。  
+- `cluster`(默认)：CLB可以将数据包转发到任一节点，不用担心丢包，因为即便该节点没有网关pod，kube-proxy或者eBPF也会将数据包转发到有该网关pod的节点，但是源ip将不再是原先客户端的ip，而是该节点的ip。CNI eBPF 保源（Cilium 等）可以解决源ip变化，属于L4方法。
+- `local`：请求到没有网关pod的节点，直接丢包，可以保证源ip不变。
 
-- `Cluster`（默认）：流量到任意节点都能转发到后端，但跨节点转发时会做 SNAT，**后端通常看不到真实客户端 IP**，且多一跳；
-- `Local`：只转发给本节点 Pod，保留源 IP，但节点间负载可能不均，且需要健康检查配合；
-- 需要真实源 IP（风控、审计、白名单）就选 `Local`，同时让 LB 的健康检查指向节点端口。
-
-### ClusterIP 不能跨集群
-
-Service 虚拟 IP 只在本集群的 kube-proxy / eBPF 里有意义，对端集群不认。跨集群服务调用只有三条路：走 Ingress / 公网 / 专线到具体 Pod；用 Submariner 这类多集群方案打通 Service；或者在上层做服务发现（DNS / 服务网格）。
+**最常用的应用场景**：
+- `cluster`：绝大多数无状态 Web/API、管理后台这类服务——不关心客户端真实 IP，优先要"任意节点都能接、负载均匀、加节点就能扛量"，多一跳转发和源 IP 丢失都可以接受。
+- `local`：必须拿到真实客户端 IP 的场景——审计/限流/IP 白名单、按来源地域调度；以及 L4 的 TCP/UDP 服务（游戏服、DNS、音视频），这类没有 X-Forwarded-For 可用，靠 local 保源 IP。（上述所有场景也可以采用CNI eBPF 保源）
+- `local` 的落地前提：业务/网关 Pod 要分布在多个节点（常见做法是 DaemonSet 或反亲和多副本），CLB 健康检查必须探节点的 NodePort，没 Pod 的节点要被摘掉，否则流量打到空节点直接失败；代价是流量按节点分布，热点节点可能不均。
+- 例外：L7 入口http请求头能加 X-Forwarded-For，源客户端ip也可以保存在这里，所以后端用 cluster 也能拿到客户端 IP，不必为了源 IP 强行用 local。
 
 ## 跨 VPC 与混合云组网
-
-两个 VPC 默认完全隔离，即使网段不冲突也不通。这一节先把术语解释清楚，再看 k8s 怎么落地。
 
 ### 术语解释
 
 - **VPC**：云上隔离的虚拟网络，自带网段、路由表、安全组。VPC 之间默认互不相通，跨 VPC 必须显式打通。
 - **对等连接（Peering）**：把两个 VPC 点对点接起来。两端都要在各自的路由表里加一条"对方网段 → 对等连接"的路由，流量只在这两个 VPC 之间走。
 - **路由传递（Transitive Routing）**：A 连 B、B 连 C，A 能不能自动到 C？Peering 不支持，必须 A-C 再建一条；CEN / Transit Gateway 支持，因为它是一个中心网关，路由会向所有接入者传播。
-- **CEN（Cloud Enterprise Network）/ Transit Gateway**：企业级中心网关。所有 VPC、IDC（自建机房）、其他云都接到这个中心，由它统一转发和传播路由，适合多 VPC、多地域的 hub-spoke（一个中心 hub 连接多个分支 spoke）组网。
+- **CEN（Cloud Enterprise Network）/ Transit Gateway**：企业级中心网关。所有 VPC、IDC（自建机房）都接到这个中心，由它统一转发和传播路由，适合多 VPC、混合云
 - **VPN 网关**：在公网上建一条 IPsec（一种标准的加密隧道协议）加密隧道，把 VPC 和 IDC / 另一个云连起来。开通快、成本低，但走公网，延迟和抖动不可控。
-- **专线（Direct Connect / Express Connect）**：从机房拉一条物理线路接到云上，不走公网。带宽大、延迟低、稳定，但价格高、开通周期长。
-- **回程路由**：请求包从 A 到 B、响应包从 B 回 A，是两条独立的路由。只配了去程、没配回程，表现就是"请求能过去、响应回不来"。
+- **专线**：从机房拉一条物理线路接到云上，不走公网。带宽大、延迟低、稳定，但价格高、开通周期长。
 - **网段重叠**：两个 VPC 用了相同 CIDR（比如都用了 `10.0.0.0/16`）。Peering 会直接拒绝；即使 CEN 打通，相同地址也无法判断该往哪边送。
-- **带宽包 / 流量费**：Peering、CEN、VPN、专线通常按带宽或流量计费，跨地域、跨 AZ 流量可能单独收费。
-
-一个例子：VPC-A 连 VPC-B、VPC-B 连 VPC-C。Peering 下 A 访问不了 C，必须在 A-C 之间再建一条；CEN 下三者都接入中心，路由自动打通。
 
 ### 三条打通路径怎么选
 
@@ -583,9 +524,7 @@ Service 虚拟 IP 只在本集群的 kube-proxy / eBPF 里有意义，对端集�
 | --- | --- | --- | --- |
 | 对等连接 Peering | 两个 VPC 点对点互联，各自加路由 | 少量 VPC 两两互联 | 不支持路由传递；网段不能重叠；VPC 多了连接数按平方增长（O(n²)） |
 | CEN / Transit Gateway | 所有 VPC、IDC 接到中心网关，路由自动传播 | 多 VPC、多地域、混合云 | 按流量计费；要规划路由策略，避免环路 |
-| VPN / 专线 | 加密隧道或物理专线连 IDC / 另一个云 | 混合云、跨云 | VPN 受公网质量影响；专线贵、开通慢 |
-
-一句话：**两个 VPC 用 Peering，三个以上用 CEN，连机房用 VPN 或专线。**
+| VPN / 专线 | 加密隧道或物理专线连 IDC / 另一个云 | 混合云、跨云 | VPN 受公网质量影响；专线贵、开通慢 
 
 ### 对 k8s 的三个关键点
 
@@ -609,19 +548,12 @@ Service 虚拟 IP 只在本集群的 kube-proxy / eBPF 里有意义，对端集�
 
 - 出方向：源地址从 `10.1.1.5:54321` 改成 `EIP:随机端口`，记录在状态表里；
 - 回方向：云端对端只认 EIP，回包到 `EIP:该端口`，NAT 查状态表改回 `10.1.1.5:54321` 送进 VPC——**整个 VPC 里的 Pod / 节点可以共用一个 EIP**，对端看到的始终是同一个出口 IP；
-- 端口是稀缺资源：一个 EIP 只有约 6.5 万个端口，Pod 共用出口时按连接分配、连接释放才回收，大流量 / 短连接场景要留意端口耗尽（云厂商一般按端口段分配来缓解）。
-
-其他要点：
-
-- 给每个节点绑 EIP 既增加暴露面又浪费地址，不推荐；给 Pod 直接绑 EIP 更不要做；
-- 需要固定出口做白名单时，用 NAT 网关的 EIP + 出口白名单，不要用节点 EIP；
-- NAT 网关按流量和处理能力计费，大流量拉镜像 / 备份会明显推高账单，能走 VPC 端点就走端点。
+- 端口无法复用情况：一个 EIP的可用端口大概6万多，如果多个pod访问的时同一个ip:端口，那么为了为了让五元组不一样，区分不同的连接，每个pod转换后的端口都需要不一定样。由于收到FIN/RST后，NAT并不会立刻删除状态表，而是要等待一段时间确认此次连接已经不会再有数据包发过来了，再删除状态表，将此次端口投入新连接。由于这个延时，当大量短连接并发时，可能会出现EIP端口耗尽，后续连接建立失败的情况
 
 **拉镜像**是最典型的出网场景：优先用云厂商的容器镜像服务 VPC 端点（PrivateLink / endpoint），流量不出 VPC、不走 NAT、不花公网流量费；跨境拉镜像再考虑加速器。
 
 ### DNS 治理
 
-- CoreDNS 是集群内 DNS 入口，Service 发现、外部域名解析都经过它；
 - `ndots:5` 会让短域名先尝试多个 search 域，产生大量无效查询，跨集群 / 外部域名场景要评估调小；
 - 大规模集群建议上 **NodeLocal DNSCache**，把 DNS 查询拦在节点本地，降低 CoreDNS 压力和解析延迟；
 - 云上内部域名（RDS、OSS、中间件）用 PrivateZone 解析，不要写死 IP；
