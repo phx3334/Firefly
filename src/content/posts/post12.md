@@ -265,39 +265,6 @@ docker buildx imagetools inspect nginx:1.27
 
 一个容易困惑的细节：Docker 早期用自己的 mediaType（`application/vnd.docker.distribution.manifest.v2+json`），OCI 是 `application/vnd.oci.image.manifest.v1+json`。现代 registry 两套都兼容，Docker 24+ 默认也开始产出 OCI 格式，所以现在两者基本可以混用。
 
-### OCI layout / oci-archive / docker-archive
-
-这三个是**把镜像从 registry 拿出来、变成离线文件**的不同格式，生产离线交付必用。
-
-| 格式 | 结构 | 特点 |
-| --- | --- | --- |
-| OCI image layout | 一个目录：`oci-layout` + `index.json` + `blobs/sha256/*` | 标准、保真，可容纳多 tag、多架构 |
-| **oci-archive** | 把上述目录打成单个 tar 包 | 同 layout 的全部优点，便于传输 |
-| docker-archive | `docker save` 的产物：`manifest.json` + `repositories` + 各层 `layer.tar` | 老格式，**只保留单平台**，index 和部分 annotation 丢失 |
-
-OCI layout 的磁盘结构：
-
-```text
-oci-layout                 # {"imageLayoutVersion": "1.0.0"}
-index.json                 # 入口：指向各 manifest（可多平台、多 tag）
-blobs/sha256/
-├── <manifest digest>      # manifest：layers + config 的指针
-├── <config digest>        # image config
-└── <layer digests>        # 各层 tar
-```
-
-生产离线场景（内网、边缘、隔离网）的标准操作：
-
-```bash
-# 外网侧：跨 registry 直接复制，不经过 docker daemon，--all 带走所有架构
-skopeo copy --all docker://registry.k8s.io/pause:3.10 oci-archive:pause-3.10.tar
-
-# 内网侧：导入自建 Harbor
-skopeo copy oci-archive:pause-3.10.tar docker://harbor.corp.local/library/pause:3.10
-```
-
-为什么不用 `docker save/load`：skopeo 不依赖 docker daemon（CI 里不用起 dockerd）、多架构保真、可以直接在两个 registry 之间搬运而不落地本地存储。`docker save` 出来的包拿进 K8s 还得走 `ctr images import`，而且多架构信息已经丢了。
-
 ### 镜像与容器的关系
 
 文章前面讲了 upperdir 和持久化，但没有单独把这条关系点透，这里补上：
