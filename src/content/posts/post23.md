@@ -746,7 +746,7 @@ spec:
   podSelector: {}    #选中pro命名空间所有pod
   policyTypes: [Ingress] #定义入站策略，由于没有定义出站规则，默认所有请求全部拒绝
 ---
-# ② 跨 namespace：只放行 frontend 里带 app=web 的 Pod 访问 api:8080
+# ② 跨 namespace：只放行 frontend命名空间里带 app=web 的 Pod 访问 api:8080
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -853,8 +853,6 @@ spec:
           port: 8080
 ```
 
-`ipBlock` 的硬限制：**它是静态 CIDR，不认 DNS 解析结果**。要按域名放行（对象存储、第三方 API），标准 NetworkPolicy 做不到，只有 CiliumNetworkPolicy 的 `toFQDNs` 能。
-
 ### 验证：别只看 "apply 成功"
 
 `kubectl apply` 成功只代表对象存进了 etcd，不代表生效。三层验证：先用策略里的 selector 反查，确认选中了预期的 Pod（选不中 = 策略悄悄失效）；再从另一个 Pod 实测连通性；Cilium 环境直接看 Hubble 的 DROPPED 事件，能告诉你哪条策略、什么原因。
@@ -899,18 +897,3 @@ L7 策略（按 HTTP 方法 / 路径放行）Cilium 也支持，但要把流量�
 - **策略规模**：calico 的 ipset、cilium 的 BPF Map 都有内存上限，几千条策略要评估节点内存。
 
 监控四件事：vSwitch IP 使用率、ENI 分配失败次数、conntrack 使用率、NAT 连接数与带宽。
-
-## 一张总表收尾
-
-| 模式     | 物理网络要求 | 封装             | 性能             | 云上可用                 | 隔离手段               |
-| -------- | ------------ | ---------------- | ---------------- | ------------------------ | ---------------------- |
-| VLAN     | 同一广播域   | 无               | 最好             | 一般不可用               | VLAN ID（4094）        |
-| GRE      | 三层可达     | IP + GRE         | 有开销           | 支持不一，少用           | key                    |
-| VXLAN    | 三层可达     | IP + UDP + VXLAN | 有开销，MTU 1450 | 可用，最通用             | VNI（约 1677 万）      |
-| BGP      | 物理设备配合 | 无               | 最好             | 基本不可用               | NetworkPolicy          |
-| IP-in-IP | 三层可达     | 仅多一个 IP 头   | 较好，MTU 1480   | 可用（协议号 4 要放行）  | NetworkPolicy          |
-| ENI 直通 | 云平台支持   | 无               | 最好，MTU 1500   | 可用（Terway / VPC CNI） | 安全组 + NetworkPolicy |
-
-选型顺序：能 BGP 直路由就选 BGP（性能最好、无封装）；云上受限于 VPC、又不需要租户隔离时选 IP-in-IP（最轻）；要跨三层且需要多租户大二层时用 VXLAN；想要无封装又不想管 BGP，就用 ENI 直通。
-
-云上网络的核心从来不是"怎么把包送到"——那是 CNI 的事。真正决定集群能不能长期稳定的是三件事：**地址先规划对，数据面按场景选对，边界策略分层守住**。这三件事做不好，换再先进的 CNI 也只是把故障换个地方发生。
