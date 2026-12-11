@@ -853,56 +853,17 @@ spec:
 ```
 
 ### ipBlock和toFQDNs
+**ipBlock的局限**：
+- **IP 必须稳定**：写死一个 /24，外部云服务、CDN、第三方 API 的 IP 经常变，不适合用 ipBlock；
+- **什么时候够用**：目标 IP 固定——自建机房的固定网段、固定的第三方 IP、内网数据库地址。例如只放行到 `10.20.0.0/16`、排除 `10.20.5.0/24`：
 
-**ipBlock的边界**：
+入站规则和出站规则都能写**ipBlock**,下面Egress 代理种策略一般只出现于出站规则：
 
-- **IP 必须稳定**：写死一个 /24，域名解析结果一变策略就漏；云服务、CDN、第三方 API 的 IP 经常变，不适合用 ipBlock；
-- **不认 DNS**：`ipBlock` 不会跟着 DNS 解析结果更新，今天能通的 OSS，明天换个 IP 就断；
-- **别匹配 ClusterIP**：DNAT 发生在策略之前还是之后没有统一保证，Service VIP 也不是真实可路由地址；
-- **注意源 IP 被 SNAT**：NodePort / LB 默认 `externalTrafficPolicy: Cluster`，客户端 IP 被换成节点 IP，按真实来源写 ipBlock 会匹配不到。
+**Egress 代理**：应用流量走Envoy之类的代理，NetworkPolicy 只放行代理，代理做域名 / SNI 白名单。跨 CNI、跨云都能用，粒度也更细（能看 SNI、HTTP Host），代价是多一跳、代理要做 HA 和容量规划。
 
-**什么时候够用**：目标 IP 固定——自建机房的固定网段、固定的第三方 IP、内网数据库地址。例如只放行到 `10.20.0.0/16`、排除 `10.20.5.0/24`：
+举个例子：业务要调 `api.stripe.com` 和 `oss-cn-hangzhou.aliyuncs.com`，这两个域名的 IP 会变，标准 NetworkPolicy 没法按域名写。做法是：集群里放一个 egress 代理（Envoy），业务把 `HTTPS_PROXY` 指向它；NetworkPolicy 只放行 `app=api` 到代理的 3128 端口，其他出站全拒；代理按域名 / SNI 白名单放行，名单外直接拒绝；代理自己的出站再走 NAT 网关的固定 EIP 出去。这样策略里只出现一个代理地址，域名名单在代理里维护，换域名只改代理配置，不用动 NetworkPolicy。
 
-**域名出站怎么办**：标准 NetworkPolicy 没有 FQDN 匹配，只有两条路。
-
-1. **Cilium 的 `toFQDNs`**：Cilium 的 DNS 代理会看 Pod 的 DNS 响应，把域名解析出的 IP 动态写进策略允许集合，策略按域名而不是 IP 写。适合 OSS、第三方 API 这种 IP 天天变的场景：
-
-```yaml
-apiVersion: cilium.io/v2
-kind: CiliumNetworkPolicy
-metadata:
-  name: allow-oss
-  namespace: prod
-spec:
-  endpointSelector:
-    matchLabels: {app: api}
-  egress:
-    - toFQDNs:
-        - matchName: oss-cn-hangzhou-internal.aliyuncs.com
-      toPorts:
-        - ports:
-            - port: "443"
-              protocol: TCP
-```
-
-三个限制：
-
-- Pod 的 DNS 必须经过 Cilium DNS 代理；DoH / DoT、写死 IP 的调用看不到，也就学不到 IP；
-- `toFQDNs` 最终落地还是 IP，多个域名共享同一个 CDN IP 时，会把同 IP 的其他域名一起放行；
-- 新域名要先解析一次才会进入允许集合，解析和策略更新之间有一个很短的窗口。
-
-要放行一组域名用 `matchPattern: "*.aliyuncs.com"`，范围越大越容易放宽，能用 `matchName` 就别用通配。
-
-2. **Egress 代理**：应用流量走 Squid / Envoy 之类的代理，NetworkPolicy 只放行代理，代理做域名 / SNI 白名单。跨 CNI、跨云都能用，粒度也更细（能看 SNI、HTTP Host），代价是多一跳、代理要做 HA 和容量规划。
-
-**怎么选**：
-
-| 场景                                        | 用什么                  |
-| ------------------------------------------- | ----------------------- |
-| 目标 IP 固定（自建机房、固定第三方 IP）     | `ipBlock`               |
-| 云服务 / 第三方 API，IP 会变，且用 Cilium   | `toFQDNs`               |
-| 非 Cilium、多云、需要 L7 域名控制           | egress 代理 + `ipBlock` |
-
+**生产实践**：入站以标签为主，外部入口交给安全组。出站以默认拒绝 + DNS 先行 + 代理 / 网关收口为主，`ipBlock` 只做固定 IP 的例外。
 ### 按identity匹配
 
 **Cilium 的底层做法：先把标签归一成 identity，再按 identity 查策略。**
