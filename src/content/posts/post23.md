@@ -729,11 +729,10 @@ NetworkPolicy 只是一个 API 对象，描述"谁可以访问谁"的期望状�
 
 ### 落地顺序：先关门，再开窗
 
-1. **划分 namespace + 定标签规范**：`app`、`tier`、`owner` 三个标签先统一，后面所有策略都依赖它；
+1. **划分 namespace + 定标签规范**：
 2. **每个 namespace 先上默认拒绝入站**（生产环境建议连出站一起拒绝）；
 3. **放行 DNS**：出站一收紧，第一个挂的就是域名解析；
 4. **按业务逐条放行**：数据库只允许 API 访问、监控只允许 Prometheus 抓取；
-5. **验证 + 观察**：selector 反查、实测连通性、看策略丢弃日志，确认没有"选不中"的假策略。
 
 ```yaml
 # ① 基座：namespace 默认拒绝入站
@@ -767,7 +766,7 @@ spec:
         - protocol: TCP
           port: 8080
 ---
-# ③ 出站白名单：DNS 必须第一个放行
+# ③ 出站白名单：DNS 必须第一个放行，如果由本地DNS缓存，这里也要放行
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -791,11 +790,11 @@ spec:
           port: 53
     - to:
         - podSelector:
-            matchLabels: {app: postgres}
+            matchLabels: {app: postgres}             #没有写 `namespaceSelector`，默认就是策略所在命名空间；没有限制端口 → 端口不限
     - to:
         - ipBlock:
-            cidr: 10.20.0.0/16
-            except: [10.20.5.0/24]
+            cidr: 10.20.0.0/16           #放行10.20.0.0/16网段，除了10.20.5.0/24
+            except: [10.20.5.0/24]          
 ```
 
 还有三类高频策略，套路相同，直接看 YAML：
@@ -805,7 +804,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-same-namespace
+  name: allow-same-namespace    
   namespace: prod
 spec:
   podSelector: {}
@@ -853,6 +852,77 @@ spec:
           port: 8080
 ```
 
+### ipBlock和toFQDNs
+
+**ipBlock的边界**：
+
+- **IP 必须稳定**：写死一个 /24，域名解析结果一变策略就漏；云服务、CDN、第三方 API 的 IP 经常变，不适合用 ipBlock；
+- **不认 DNS**：`ipBlock` 不会跟着 DNS 解析结果更新，今天能通的 OSS，明天换个 IP 就断；
+- **别匹配 ClusterIP**：DNAT 发生在策略之前还是之后没有统一保证，Service VIP 也不是真实可路由地址；
+- **注意源 IP 被 SNAT**：NodePort / LB 默认 `externalTrafficPolicy: Cluster`，客户端 IP 被换成节点 IP，按真实来源写 ipBlock 会匹配不到。
+
+**什么时候够用**：目标 IP 固定——自建机房的固定网段、固定的第三方 IP、内网数据库地址。例如只放行到 `10.20.0.0/16`、排除 `10.20.5.0/24`：
+
+**域名出站怎么办**：标准 NetworkPolicy 没有 FQDN 匹配，只有两条路。
+
+1. **Cilium 的 `toFQDNs`**：Cilium 的 DNS 代理会看 Pod 的 DNS 响应，把域名解析出的 IP 动态写进策略允许集合，策略按域名而不是 IP 写。适合 OSS、第三方 API 这种 IP 天天变的场景：
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-oss
+  namespace: prod
+spec:
+  endpointSelector:
+    matchLabels: {app: api}
+  egress:
+    - toFQDNs:
+        - matchName: oss-cn-hangzhou-internal.aliyuncs.com
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+```
+
+三个限制：
+
+- Pod 的 DNS 必须经过 Cilium DNS 代理；DoH / DoT、写死 IP 的调用看不到，也就学不到 IP；
+- `toFQDNs` 最终落地还是 IP，多个域名共享同一个 CDN IP 时，会把同 IP 的其他域名一起放行；
+- 新域名要先解析一次才会进入允许集合，解析和策略更新之间有一个很短的窗口。
+
+要放行一组域名用 `matchPattern: "*.aliyuncs.com"`，范围越大越容易放宽，能用 `matchName` 就别用通配。
+
+2. **Egress 代理**：应用流量走 Squid / Envoy 之类的代理，NetworkPolicy 只放行代理，代理做域名 / SNI 白名单。跨 CNI、跨云都能用，粒度也更细（能看 SNI、HTTP Host），代价是多一跳、代理要做 HA 和容量规划。
+
+**怎么选**：
+
+| 场景                                        | 用什么                  |
+| ------------------------------------------- | ----------------------- |
+| 目标 IP 固定（自建机房、固定第三方 IP）     | `ipBlock`               |
+| 云服务 / 第三方 API，IP 会变，且用 Cilium   | `toFQDNs`               |
+| 非 Cilium、多云、需要 L7 域名控制           | egress 代理 + `ipBlock` |
+
+### 按identity匹配
+
+**Cilium 的底层做法：先把标签归一成 identity，再按 identity 查策略。**
+
+- **标签 → identity**：agent 把 Pod 的安全相关标签（namespace、app、version...）算成一个数值 ID，标签集合相同的 Pod 共享同一个 identity；
+- **identity → 策略**：NetworkPolicy 的 selector 被翻译成"源 identity → 目的 identity + 端口"的允许关系，存进 BPF Map；
+- **包 → identity**：包进内核后先查 ipcache（IP → identity），再查 policy map（identity 对 → 放行 / 拒绝），全程哈希查找，规则里不出现具体 IP。
+
+举个具体例子：`app=api` 有三个副本，它们共享同一个 identity；某个 Pod 重建、IP 从 `10.244.1.5` 变成 `10.244.1.9`，identity 不变，策略不用改一行，新 Pod 自动继承。这就是"以身份为中心"的实际含义——**策略绑定的是标签组合，不是 IP**。
+
+**同样写 selector，Calico 走的是另一条路：标签最终被翻译成 IP 集合。**
+
+- Felix 监听 Pod / Endpoint / 策略变化，把每个 selector 展开成一组匹配的 Pod IP，写进 ipset；
+- iptables 规则只引用 ipset 名字，不逐个写 IP；
+- Pod 增删、标签变化、IP 漂移时，Felix 更新 ipset 成员；包路径还是 iptables / netfilter，按 IP 匹配。
+
+**cilium优势**
+- IP 漂移不用改策略 ：策略绑定 identity，Pod 重建、扩缩容、换节点，只要标签不变 identity 就不变；Calico 要更新每个节点上的 ipset 成员，Pod 高频变更时差距明显。
+- 规模随 identity 数增长，不随 Pod 数增长 ：1000 个同标签 Pod 共享一个 identity；Calico 的 ipset 里要装这 1000 个 IP，且每个节点各存一份，Pod 越多集合越大、更新越频繁。
+
 ### 验证：别只看 "apply 成功"
 
 `kubectl apply` 成功只代表对象存进了 etcd，不代表生效。三层验证：先用策略里的 selector 反查，确认选中了预期的 Pod（选不中 = 策略悄悄失效）；再从另一个 Pod 实测连通性；Cilium 环境直接看 Hubble 的 DROPPED 事件，能告诉你哪条策略、什么原因。
@@ -868,13 +938,6 @@ spec:
 | `policyTypes` 省略      | Egress 没被限制住                    | 不写 `policyTypes` 时，只有出现 `egress` 规则才启用 Egress；要"默认拒绝出站"必须显式写 `policyTypes: [Egress]` 且不给规则 |
 | 来源 IP 对不上          | `ipBlock` 规则匹配不到               | NodePort / LB 默认 `externalTrafficPolicy: Cluster`，源地址被 SNAT 成节点 IP；改 `Local` 才保留真实源 IP                  |
 | kubelet 探针被误杀      | Pod 一直 NotReady，事件里 probe 超时 | 探针从节点 IP 发起，部分 CNI 的 default-deny 会挡住；视实现决定是否放行节点 CIDR                                          |
-
-### Cilium 的扩展
-
-- **按 identity 匹配**：策略选中标签而非 IP，Pod 重建、IP 变了照旧生效；
-- **按域名出站（`toFQDNs`）**：Agent 通过 DNS 代理把解析结果动态映射成 IP 集合，解决"对象存储 IP 天天变"的问题。
-
-L7 策略（按 HTTP 方法 / 路径放行）Cilium 也支持，但要把流量转给节点上的 Envoy 校验，有性能和排障成本——生产里 L7 治理通常交给服务网格（Istio / Linkerd），Cilium 只做 L3/L4 兜底。
 
 ### 多租户：软隔离与硬隔离
 
