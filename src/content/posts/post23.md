@@ -168,9 +168,9 @@ Pod 网络就绪 → 启动业务容器，逐个加入 Pause 的 netns
 
 ### 同节点：网桥还是 veth 直连
 **通过虚拟网桥通信**：创建pod的时候，pod内部会有一个虚拟的eth0网口，它的对端veth连在宿主机的虚拟网桥（充当交换机，支持ARP）上，同节点pod通信时，只看mac地址，不看ip，根据mac->veth的一个关联，直接转发到目标 Pod 的 veth。
-**veth直连**：calico CNI在创建pod时，会下发一个/32的精确路由到本机内核的路由表，同节点pod通信时直接通过eth0进入宿主机一侧veth查找内核的路由表，路由到目标pod。全程无虚拟网桥，广播域。
-**Cilium 同节点 Pod 直通**：不需要网桥和宿主机路由表。而是到达宿主机`lxcA`（lxc 开头是 Cilium 的 veth 命名习惯）一侧，进入内核，触发TC ingress eBPF程序，查找cilium_lxc（endpoint map），依据pod ip->veth的一个关系，直接转发到目标 Pod 的 veth。如果查不到，说明该pod不再该节点，进行其他策略。
-**VPC原生CNI**: 每个ECS实例创建时，会分配一个ENI虚拟网卡，网卡上绑定了一个私网ip，并且还有插槽可以绑定辅助私网ip。常见的做法是，一个ENI上会有好几个插槽，每一个插槽绑定一个CIDR，例如10.0.1.16/28，一共包含16个IP地址，那么这个ECS内部最多可以存在16*插槽数量的pod。pod间通信时，也是从内部eth0出发到宿主机veth一侧，通过内核记录的路由表进行三层路由到目标pod的对端veth。
+**veth直连**：calico CNI 创建 Pod 时不会建网桥，但 Pod 内还是要有一条默认路由，于是把网关写成一个**链路本地地址 169.254.1.1**——这就是 calico 的**链路本地网关**（169.254.0.0/16 是 RFC 3927（IPv4 链路本地地址自动分配规范） 保留的链路本地网段，正常规划不会拿它当 VPC / Pod 网段）。它并不是一台真实的网关设备，而是配在宿主机一侧的 veth 上：Pod 发 ARP 问 169.254.1.1 的 MAC 时由对端直接应答，包顺着 veth 就进了宿主机协议栈，包进主机后，calico 为本机每个 Pod IP 下发的 /32 精确路由生效，内核直接查表送到目标 Pod 的对端 veth。全程没有虚拟网桥，也没有广播域，ARP 只发生在 Pod 和自己那条 veth 之间。
+**Cilium 同节点 Pod 直通**：不需要网桥和宿主机路由表，但同样也是采用链路本地网关。到达宿主机`lxcA`（lxc 开头是 Cilium 的 veth 命名习惯）一侧，进入内核，触发TC ingress eBPF程序，查找cilium_lxc（endpoint map），依据pod ip->veth的一个关系，直接转发到目标 Pod 的 veth。如果查不到，说明该pod不再该节点，进行其他策略。
+**VPC原生CNI**: 同样不需要网桥，采用链路本地网关。每个ECS实例创建时，会分配一个ENI虚拟网卡，网卡上绑定了一个私网ip，并且还有插槽可以绑定辅助私网ip。常见的做法是，一个ENI上会有好几个插槽，每一个插槽绑定一个CIDR，例如10.0.1.16/28，一共包含16个IP地址，那么这个ECS内部最多可以存在16*插槽数量的pod。pod间通信时，也是从内部eth0出发到宿主机veth一侧，通过内核记录的路由表进行三层路由到目标pod的对端veth。
 
 ### 跨节点：自建集群的三条路
 
@@ -206,7 +206,7 @@ VXLAN 解决的就是 VLAN 的死穴：**不要求节点在同一广播域，只
 
 封装格式：`外层 IP 头 + UDP 头（标准 4789，flannel 默认 8472）+ VXLAN 头（8 字节，含 VNI）+ 原始以太帧`。
 
-**一次跨节点通信的完整流程**（flannel VXLAN 后端，Pod A 10.244.1.2 在 node1，Pod B 10.244.2.3 在 node2）：
+**一次跨节点通信的完整流程**（flannel VXLAN 后端，Pod A 10.244.1.2 在 node1，Pod B 10.244.2.3 在 node2；node1 10.0.2.10、node2 10.0.2.11，两台节点同网段，VXLAN 照样封装）：
 
 ```text
 1. Pod A 发包，目的 10.244.2.3，查自己的路由 → 默认网关 cni0
@@ -238,7 +238,7 @@ BGP 是反向思路：**不封装，让物理网络直接认识 Pod 地址**。
 
 原理只有一句话：**BGP 是路由协议，它不搬运数据，只交换"哪个网段在谁后面"的信息**，转发还是靠每个设备各自的路由表。
 
-**一次完整通信流程**（node1 10.0.1.10、node2 10.0.1.11，交换机与两台节点建了 BGP peer）：
+**一次完整通信流程**（node1 10.0.1.10、node2 10.0.1.11，两台节点同网段，交换机与两台节点建了 BGP peer）：
 
 ```text
 1. node1 的 BIRD 向交换机宣告：10.244.1.0/24，下一跳 10.0.1.10
@@ -249,10 +249,12 @@ BGP 是反向思路：**不封装，让物理网络直接认识 Pod 地址**。
 3. Pod A(10.244.1.2) 访问 Pod B(10.244.2.3)，包出 Pod A
 4. node1 查路由：10.244.2.0/24 → 10.0.1.11
 5. 原始包直接从节点发出，源 10.244.1.2、目的 10.244.2.3，无封装
-6. 交换机按 BGP 路由送到 node2
+6. 交换机按 MAC 把包转发给 node2（同网段不用查 Pod 路由）
 7. node2 查本地路由，10.244.2.3 在本机 → 送到 Pod B
 回程对称：node2 按 10.244.1.0/24 的路由退回
 ```
+
+**跨网段的前提**：上面是同网段的例子，下一跳在本地子网内，包二层直接送到对端节点，物理网络认不认识 Pod IP 都不影响。跨网段时下一跳不在本地子网，包必须先交给网关，而目的 IP 仍然是 Pod IP——比如 node1（10.0.1.10）访问 node3（10.0.3.20）上的 Pod，包到 node1 的网关时目的地址还是 `10.244.3.4`，网关和沿途每个路由器都必须有 `10.244.3.0/24 → 10.0.3.20` 这条路由，否则包到网关就丢。所以跨网段直路由的硬前提是**物理网络参与 BGP 并把 Pod 网段传播出去**，只在节点之间组 mesh 不够；物理网络做不到，就只能退到下一节的 CrossSubnet，把跨网段流量放进隧道。
 
 **优点**：零封装、MTU 1500、性能最好；Pod IP 全程可见，抓包和设备排障直观；不依赖隧道端口。
 
@@ -286,7 +288,7 @@ node1 路由表：
 2. node1 查路由，最长前缀命中 10.244.2.0/24，下一跳 10.0.2.11，出接口 eth0
 3. 10.0.2.11 与 eth0 的 10.0.2.10 同子网，直接 ARP 问到 node2 的 MAC，
    包原样发出，源 10.244.1.2、目的 10.244.2.3，零封装、MTU 1500
-4. node2 上 10.244.2.0/24 是 dev cni0 的直连路由，直接送到 Pod B
+4. node2 上 10.244.2.0/24 是 dev cni0 的直连路由，直接送到 Pod B（也就通节点pod通信时veth直连模式）
 
 不同网段：node1 10.0.2.10（10.0.2.0/24）、node3 10.0.3.20（10.0.3.0/24）
 node1 路由表：
@@ -317,20 +319,24 @@ node1 路由表：
 - 路由表托管，只能加"网段 → 网关 / ENI"的条目，Pod 明细路由进不去；
 - 二层能力只存在于单个 vSwitch 内部，跨 vSwitch 一律三层；
 
-上了云，判断标准只有一条：**VPC 会不会替 Pod 网段维护路由**。不会。所以跨节点在数据面上只剩两种形态：让 Pod 直接用 VPC 地址（VPC 原生），或者把 Pod 包封进节点 IP 之间（overlay 叠加）。BGP 直路由在云上也没有对应物——VPC 不跑 BGP，节点也找不到能建 peer 的交换机。
-
 ### VPC原生
 
-**一次跨节点通信**（Pod A 10.0.1.16 在 node1，Pod B 10.0.2.20 在 node2）：
+**本质：Pod IP 就是 VPC 地址**。CNI 调云 API 把 vSwitch 的辅助私网 IP 绑到节点的 ENI 上，再配给 Pod；VPC 的控制面本来就知道每个 IP 绑在哪块 ENI 上，所以跨节点不需要 Pod 路由，也不需要隧道，VPC 自己就能把包送到对端。
+
+**一次跨节点通信**（Pod A 10.0.1.16 在 node1、vSwitch-A（AZ-A），Pod B 10.0.2.20 在 node2、vSwitch-B（AZ-B），跨 vSwitch、跨 AZ）：
 
 ```text
 1. Pod A 发包，目的 10.0.2.20；Pod 内默认路由指向主机侧 veth 的链路本地网关（169.254.1.1）
-2. node1 查路由：目的地址不在本机，命中 VPC 内网路由，从节点主 ENI eth0 交给 VPC 网关
-3. 包进 VPC：源 10.0.1.16、目的 10.0.2.20，零封装
-   VPC 按"IP → ENI"的绑定关系送到 node2 的 ENI，跨 vSwitch 走 VPC 三层
+2. node1 查路由：10.0.2.20 不在本机，也不在 vSwitch-A 的 10.0.1.0/24 内，
+   命中 VPC 内网路由，交给 vSwitch-A 的网关，从节点主 ENI eth0 发出
+3. 包进 VPC：源 10.0.1.16（Pod IP，不是节点 IP）、目的 10.0.2.20，零封装
+   VPC 按"IP → ENI"的绑定关系查到 10.0.2.20 在 AZ-B、vSwitch-B 的 node2 ENI 上，
+   经 VPC 骨干从 AZ-A 送到 AZ-B，再交给 node2 的 ENI
 4. node2 内核按 Pod 的 /32 路由，把包从主机侧 veth 送进 Pod B
 回程对称：10.0.1.16 同样绑在 node1 的 ENI 上，VPC 直接送回
 ```
+
+同 vSwitch 的节点走的是同一条路：VPC 按"IP → ENI"直接送到对端 ENI，只是少了跨 vSwitch 的那一跳，转发方式不变。
 
 **两种落地粒度**：
 
@@ -343,33 +349,26 @@ node1 路由表：
 - **Pod 生命周期受云 API 影响**：申请 IP、挂 ENI 都要调云 API，限流、配额不足、ENI 挂载延迟都会让扩容卡住；
 - **和云绑定**：CNI 是云厂商插件，节点要挂 RAM 角色，换云就得换实现
 
-### 链式叠加 Calico / Cilium
+### 云上 overlay（把 Flannel/Calico/Cilium 作为主 CNI）
 
 **本质：在 VPC 上再叠一层 Pod 网络**。VPC 只负责"节点到节点"，Pod 网段由 CNI 自己管，跨节点时把原始 Pod 包封进节点 IP 之间——VPC 完全不知道 10.244.x.x 的存在。"链式"指的就是这条链上套着两层地址：外层归 VPC，内层归 CNI，两层各查各的路由表。
 
-**云上 Calico / Cilium 的形态**：
-
-- **Calico 的 BGP 降级**：没有交换机和路由器权限，BGP 只能在节点之间组 mesh，交换"对方 Pod 网段在谁后面"；物理网络仍然不认识 Pod IP，所以数据面必须走隧道，实际只剩 IPIP 和 VXLAN 两种模式；
-- **Cilium 默认走隧道**：VXLAN / Geneve 封装，eBPF 负责转发、策略和 Service（替代 kube-proxy）。native routing 要求底层能把 Pod 网段路由到对应节点，云上只有 Pod IP 本身就是 VPC 地址（ENI 模式）时才成立，普通 VPC 集群只能用隧道。
-
-**一次跨节点通信**（Pod A 10.244.1.2 在 node1，Pod B 10.244.2.3 在 node2）：
+**一次跨节点通信**（Pod A 10.244.1.2 在 node1 10.0.1.10，Pod B 10.244.2.3 在 node2 10.0.2.11，两台节点跨网段）：
 
 ```text
-1. Pod A 出包，node1 路由命中：10.244.2.0/24 via 10.0.2.11 dev tunl0 / vxlan.calico
+1. Pod A 出包，node1 路由命中：10.244.2.0/24 via 10.0.2.11 dev vxlan.calico
 2. 进隧道设备封装：
-   IPIP：加 20 字节外层 IP 头，协议号 4
    VXLAN：加外层 IP + UDP 8472/4789 + VXLAN 头，约 50 字节
    外层 10.0.1.10 → 10.0.2.11，内层 10.244.1.2 → 10.244.2.3 原样保留
 3. 外层包以节点身份进 VPC：vSwitch、路由表、安全组、流日志看到的都是节点 IP
 4. node2 拆掉外层头，按本地路由把原始包送进 Pod B 的 veth
 回程对称
 ```
-
-**最大的价值是 VPC 侧零配置**：不用加 Pod 路由、不用动 ENI 配额、不用管源地址检查，只要节点之间三层可达（同 VPC 天然可达，跨 VPC 靠 Peering / CEN），隧道流量放行即可——VXLAN 放行 UDP 8472 / 4789，IPIP 放行协议号 4。这是 overlay 在云上仍然最通用的根本原因。
+**同 vSwitch 也一样走隧道**
 
 **代价**：
 
-- **MTU**：IPIP 1480、VXLAN 1450，Pod 网卡和 CNI 必须同步调小；云上基本是纯隧道，没有自建那种"同网段 1500、跨网段 1450"的分层，统一按封装后的最小值配；
+- **MTU**：VXLAN 1450，Pod 网卡和 CNI 必须同步调小；云上基本是纯隧道，没有自建那种"同网段 1500、跨网段 1450"的分层，统一按封装后的最小值配；
 - **VPC 层看不到 Pod**：安全组只能按节点 / ENI 配，流日志只有节点 IP，Pod 之间的访问控制只能靠 CNI 自己的 NetworkPolicy；排障要分两层——节点间不通查 VPC，节点通但 Pod 不通查隧道设备、FDB 和路由；
 - **性能与成本**：每包一次封装 / 解封装，多 20~50 字节开销，跨 AZ 还要叠加 VPC 骨干的延迟和流量费；
 - **换来的是地址自由**：Pod 网段随便划，不占 vSwitch 地址、不吃 ENI 配额，Pod 密度只受节点资源限制，这是大集群和地址紧张场景仍然选 overlay 的理由。
@@ -379,8 +378,6 @@ node1 路由表：
 | 维度            | VPC 原生（ENI 直通）             | 链式叠加（overlay）                   |
 | --------------- | -------------------------------- | ------------------------------------- |
 | Pod IP 来源     | vSwitch 子网，绑在 ENI 上        | 独立 Pod CIDR                         |
-| 跨节点路径      | VPC 按"IP → ENI"直接转发，零封装 | 节点间隧道，VPC 只转发外层            |
-| 封装 / MTU      | 无 / 1500                        | 20~50 字节 / 1480~1450                |
 | 单节点 Pod 上限 | 实例规格的 ENI / IP 配额         | `max-pods`（默认 110）                |
 | 地址消耗        | 每 Pod 一个 vSwitch 地址         | 不占 VPC 地址                         |
 | 隔离粒度        | 可到 Pod 级安全组（视云厂商）    | 节点安全组 + NetworkPolicy            |
@@ -393,7 +390,7 @@ node1 路由表：
 
 ### 先理清：CNI 和数据面模式是什么关系
 
-CNI（Container Network Interface）是一份**接口规范**，只规定两件事：kubelet 怎么调插件（ADD / DEL / CHECK 三个动作，传入 netns 和容器 ID），插件怎么把结果（分配的 IP、网关、路由）返回给 kubelet。
+CNI（Container Network Interface）是一份**接口规范**，只规定两件事：kubelet 怎么调插件，插件怎么把结果（分配的 IP、网关、路由）返回给 kubelet。
 
 它不管包具体怎么转发。一个完整的 CNI 方案通常包含四块：
 
@@ -404,44 +401,34 @@ CNI（Container Network Interface）是一份**接口规范**，只规定两件�
 | 数据面      | 决定跨节点怎么通                             | VXLAN、IP-in-IP、BGP、ENI 直通           |
 | 策略 / 服务 | 可选：NetworkPolicy 引擎、Service 转发       | calico Felix、Cilium eBPF、kube-proxy    |
 
-所以"选 CNI"选的是一个插件和它背后的数据面组合：flannel 是"CNI + VXLAN / host-gw"，calico 是"CNI + BGP / IPIP / VXLAN + 策略"，cilium 是"CNI + eBPF"，Terway 是"CNI + ENI 直通"。
+所以"选 CNI"选的是一个插件和它背后的数据面组合：flannel 是"CNI + VXLAN"，calico 是"CNI + BGP / VXLAN + 策略"，cilium 是"CNI + eBPF"，Terway 是"CNI + ENI 直通"。
 
 VXLAN、BGP 这些是**数据面的实现手段**，CNI 是**调用这些手段的规范和外壳**。同一个 CNI 能换数据面（calico 支持三种后端），同一个数据面也能被多个 CNI 使用（flannel 和 calico 都用 VXLAN）。这也说明"选 flannel 还是 calico"和"用 VXLAN 还是 BGP"是两个不同层面的问题。
 
 ### flannel：只解决连通性
 
-**是什么**：CoreOS 最早做的容器网络方案，也是最简单的 CNI 插件，只做一件事——把跨节点 Pod 网络打通。不做网络策略，不做 Service 转发。
+**是什么**：最简单的 CNI 插件，只做一件事——把跨节点 Pod 网络打通。不做网络策略，不做 Service 转发。
 
-**架构**：每节点一个 flanneld（DaemonSet），从 apiserver / etcd 拿集群网段和节点分配表，给本节点切一块 PodCIDR，把模式信息写进 `/etc/cni/net.d/` 的 conflist；网卡配置由标准的 bridge 插件完成，跨节点转发由内核完成（VXLAN 模块或路由表）。
+**架构**：每节点一个 flanneld（DaemonSet），从 apiserver / etcd 拿集群网段和节点分配表，给本节点切一块 PodCIDR，把模式信息写进 `/etc/cni/net.d/` 的 conflist；网卡配置由标准的 bridge 插件完成，跨节点转发由内核完成（VXLAN 模块）。
 
-**后端**：
-
-| 后端          | 原理                                                           | 条件                                         |
-| ------------- | -------------------------------------------------------------- | -------------------------------------------- |
-| vxlan（默认） | 内核 VXLAN 隧道                                                | 节点三层可达                                 |
-| host-gw       | 纯路由：给每个对端节点写"对方 PodCIDR → 节点 IP"的路由，不封装 | 所有节点在同一二层域（云上等于同一 vSwitch） |
-| udp           | 用户态封装，已废弃                                             | 不推荐                                       |
-
-**优缺点**：组件少、配置简单、稳定、好排查；代价是功能少（没有策略、没有 L7），host-gw 要求同二层，跨网段只能退回 VXLAN。适合小集群、学习环境、只要求连通的场景；需要网络策略就不要单用它。
-
-**云上的限制**：host-gw 要求同 vSwitch（同 AZ），节点跨 AZ 就用不了。需要策略时通常是"flannel 管转发 + calico 管策略"的组合，阿里云 ACK 的 Flannel 插件就是这个做法。
+**优缺点**：组件少、配置简单、稳定、好排查；代价是功能少（没有策略、没有 L7），适合小集群、学习环境、只要求连通的场景；需要网络策略就不要单用它。
 
 ### calico：路由 + 策略，自建集群的主力
 
-**是什么**：Tigera 主导的 CNI 插件和网络策略引擎，CNCF 毕业项目。比 flannel 多两件事：**可选的 BGP 路由数据面**和**完整的 NetworkPolicy 实现**。自建 IDC 里它是出现频率最高的选择，也是很多托管 k8s 服务的策略底座。
+拥有**可选的 BGP 路由数据面**和**完整的 NetworkPolicy 实现**。自建 IDC 里它是出现频率最高的选择，也是很多托管 k8s 服务的策略底座。
 
 **架构**：
 
 | 组件                    | 位置               | 职责                                                                   |
 | ----------------------- | ------------------ | ---------------------------------------------------------------------- |
-| Felix                   | 每节点 DaemonSet   | 核心：把期望状态写进内核——路由、iptables 规则、ipset 集合              |
+| Felix                   | 每节点 DaemonSet   | 核心：把期望状态写进内核——路由、iptables 规则，ipset规则             |
 | BIRD                    | 每节点（BGP 模式） | BGP 客户端，和其他节点 / 交换机交换 PodCIDR 路由                       |
 | confd                   | 每节点             | 监听配置变化，通知 BIRD 重算路由                                       |
 | Typha                   | 集群级（大规模）   | 缓存 apiserver 事件分发给各节点 Felix，避免几千个 watch 打爆 apiserver |
 | CNI 插件                | 每节点             | 建 veth、配 IP、写路由，把 Pod 注册给 Felix                            |
 | calico-kube-controllers | 集群级             | IPAM 块回收、策略同步等控制器逻辑                                      |
 
-**IPAM**：不像 flannel 那样"每节点固定一块"，而是维护全局地址池，节点按需申请 block（默认 /26，64 个地址），用完再要下一块。节点 Pod 密度不同也能自适应，地址利用率更高。
+**IPAM**：按 block 动态分配，不是给每个节点静态切 PodCIDR。默认的 calico-ipam 不看 Node 的 `podCIDR` 字段，自己维护一个全局 IPPool（就是建集群时给 Pod 的网段，如 `10.244.0.0/16`），再切成 block 按需分配：节点上第一个 Pod 要 IP 时，calico-ipam 发现本地没有可用 block，就从 IPPool 里挑一个空闲 block（默认 /26，64 个地址）绑定到本节点，写成 IPAMBlock 对象（记录归属节点、CIDR 和已分配的 IP）；之后这个节点的 Pod 都从这块里分，用完再申请下一块。节点删除或 block 空了，由 calico-kube-controllers 回收。blockSize 可以在 IPPool 里改（IPv4 默认 26），节点密度大就调小提高利用率，代价是 block 数量和路由条目变多。和 flannel 每节点固定一块 /24 相比，这种方式对 Pod 密度差异更友好，地址利用率更高。
 
 **数据面模式**：
 
@@ -451,14 +438,9 @@ VXLAN、BGP 这些是**数据面的实现手段**，CNI 是**调用这些手段�
 | VXLAN       | 同 VXLAN 原理                                     | 云上、需要跨三层           |
 | CrossSubnet | 同子网直路由，跨子网才封装                        | 大规模集群，兼顾性能与通用 |
 
-**网络策略**：Felix 把 NetworkPolicy 翻译成 iptables 链和 ipset 集合，完整实现 k8s 原生策略，还扩展了 GlobalNetworkPolicy（集群级、可跨 namespace 选 Pod）、策略优先级、显式 deny 等能力。ipset 是哈希查找，比纯 iptables 逐条遍历快，但几千条策略的规模下仍有开销。
+**策略是什么**：NetworkPolicy 本质是一张 L3/L4 白名单——按标签选中 Pod，被选中的方向只放行规则里写的来源 / 目的和端口，没写的默认拒绝；没有策略选中的 Pod 仍然全通。它只是一个 API 对象，自己不执行；calico 的 Felix 在每个节点把策略翻译成 iptables 链，按 Pod 的 veth / IP 匹配流量，在内核里过滤，所以策略是**分布式执行**的：每个节点只管本机 Pod 的进出流量，不经过中心网关。
 
-**优缺点**：
-
-- 优点：数据面可切换（BGP / IPIP / VXLAN）、策略能力强、IPAM 灵活、社区大、和托管服务集成好；
-- 缺点：组件比 flannel 多；iptables 数据面在上万 Pod、大量 Service 的规模下有性能上限；BGP 模式在云上受限。
-
-**云上怎么用**：VPC 不让节点注入 BGP 路由，所以云上把 calico 切成 VXLAN 或 IPIP 模式，实际就是"带策略的 flannel"。真要在云上追求性能和原生地址，直接上 ENI 直通更省事。
+**ipset 是什么**：内核里的一个 IP 集合容器，把一批 IP / 网段 / 端口预存成哈希表（`hash:ip`、`hash:net`、`hash:ip,port`）。iptables 规则不逐个写 IP，只引用集合名，匹配时做一次哈希查找。calico 把策略里"一组源 / 目的 IP、端口"都写成 ipset，Pod 扩缩容或策略变化时只更新集合内容，不用重写 iptables 链；比纯 iptables 逐条遍历快，但包仍要走 netfilter，几千条策略的规模下还是有开销。
 
 ### cilium：eBPF 数据面，云上可观测性最好
 
@@ -544,32 +526,28 @@ node2 入站：lxc-yyy 的 BPF 程序（ingress）再做一次策略检查 → �
 
 **怎么选**：普通业务、追求稳 → calico（成熟、策略够用）；云原生深度玩家、微服务安全治理、大规模高性能诉求 → Cilium。趋势上 Cilium 是明确的下一代方向，但落地前先确认内核版本和团队学习成本。
 
-### ENI 直通：云上特有的第三条路
+### VPC原生CNI
 
-overlay 之外，云厂商还提供了一条自建没有的路：**Pod 直接使用 VPC 地址**。
+**是什么**：云厂商提供的 CNI 插件，Pod 直接使用 VPC 地址——Pod IP 就是 ENI 或 ENI 辅助私网 IP，跨节点交给 VPC 原生路由，不做任何封装。代表是阿里云 Terway、AWS VPC CNI、腾讯云 VPC-CNI；它和 flannel / calico / cilium 不是同一类，后者自己造一层 Pod 网络，前者把 Pod 直接塞进 VPC。
 
-原理：CNI 插件（阿里云 Terway、AWS VPC CNI）调云 API，给 Pod 申请 ENI 或辅助 IP，直接配到 Pod 的网卡上。Pod IP 就是 vSwitch 的真实地址，跨节点走 VPC 原生路由，无封装、MTU 1500。
+**能力边界**：
 
-代价是**消耗 vSwitch 地址和 ENI 配额**：每个 Pod 占一个 VPC 地址，单节点能挂多少 ENI、每个 ENI 多少辅助 IP 都是硬上限，配额算错就是 Pod Pending。收益是性能最好、Pod 可绑独立安全组、VPC flow log 能直接看到 Pod 流量。
+- 转发、路由、跨 AZ 全交给 VPC，无封装、MTU 1500；
+- Pod IP 在 VPC 里可见，VPC flow log、网络 ACL 能直接看到 Pod；独占 ENI 模式下还能给 Pod 绑独立安全组；
+- 但 Pod 级策略不是 VPC 自带的：Terway 默认模式用 Calico Felix 执行 NetworkPolicy、kube-proxy 做 Service 转发；DataPath V2 / IPvlan 模式再换成 Cilium eBPF 替代 kube-proxy 和策略。所以"VPC 原生"说的是地址和转发，策略与 Service 仍要靠叠加的组件。
 
-### 选型对照
+**优缺点**：
 
-| 维度     | flannel             | calico               | cilium               | ENI 直通（Terway）         |
-| -------- | ------------------- | -------------------- | -------------------- | -------------------------- |
-| 数据面   | VXLAN / host-gw     | BGP / IPIP / VXLAN   | eBPF                 | VPC 原生路由               |
-| 网络策略 | 无（需叠加 calico） | 强，iptables + ipset | 强，BPF Map，支持 L7 | 视厂商集成                 |
-| 性能     | 中，有封装          | 中高                 | 高                   | 最高                       |
-| 地址消耗 | 少                  | 少                   | 少                   | 多，每 Pod 一个 vSwitch IP |
-| 复杂度   | 低                  | 中                   | 高                   | 低（托管）                 |
-| 推荐场景 | 小集群 / 学习       | 通用、自建 IDC       | 大规模、深度治理     | 云上生产、性能敏感         |
+- 优点：性能最好的一档（无封装、MTU 1500）；Pod IP 在 VPC 里可观测、可绑安全组；跨 AZ、跨 VPC 直接用 VPC 的 Peering / CEN，不用自己维护隧道；
+- 缺点：地址消耗大，每个 Pod 一个 vSwitch IP；受 ENI / IP 配额硬限制，配额到顶就是 Pod Pending；创建 Pod 依赖云 API，限流、ENI 挂载延迟会拖慢扩容；和云厂商绑定，换云要换插件。
 
-选型原则：云上生产优先 ENI 直通（性能和可观测都最好），地址配额不够或要大规模多租户时用 overlay；自建 IDC 优先 calico BGP；需要 L7 策略和极致性能再上 cilium。
+**怎么选**：云上生产、性能敏感、需要 Pod 级安全组或流日志 → 优先 VPC 原生；vSwitch 地址不够、要多集群互通、或想跨云可移植 → overlay。托管集群默认基本都是 VPC 原生（ACK 默认 Terway、EKS 默认 VPC CNI）。
 
 ## Service 与南北向入口
 
 ### 先分清：内核原生 vs 用户态
 
-数据面真正干转发 / 封装的是内核原生能力：VXLAN、IP-in-IP、veth、网桥、路由表、FDB、ARP 表、iptables、IPVS，都是内核模块或内核网络栈的一部分。
+数据面真正干转发 / 封装的是内核原生能力：VXLAN、veth、网桥、路由表、FDB、ARP 表、iptables、IPVS，都是内核模块或内核网络栈的一部分。
 
 控制面跑在用户态：BGP 协议本身内核不认识，是 BIRD / gobgp 算好路由再写进内核；flanneld、calico、cilium-agent、kube-proxy 也都是用户态进程，负责把期望状态翻译成内核表项，自己不转发包。
 
@@ -683,12 +661,77 @@ kubelet / kubectl / CI-CD（VPC 内直连，或本地经 VPN / 专线进来）
 
 ### DNS 治理
 
-- `ndots:5` 会让短域名先尝试多个 search 域，产生大量无效查询，跨集群 / 外部域名场景要评估调小；
-- 大规模集群建议上 **NodeLocal DNSCache**，把 DNS 查询拦在节点本地，降低 CoreDNS 压力和解析延迟；
-- 云上内部域名（RDS、OSS、中间件）用 PrivateZone 解析，不要写死 IP；
-- 出网策略收紧后，**第一件事是放行 DNS**（UDP/TCP 53），否则域名解析和所有外部调用一起挂。
+DNS 治理的核心就三件事：**减少无效查询、把查询拦近、别把地址写死**；再叠加一条：收紧出网前先放行 DNS。
 
-出网治理清单：固定出口 IP、出口白名单、禁止 Pod 绑 EIP、镜像走 VPC 端点、DNS 统一走 CoreDNS / PrivateZone、每月审计一次出网域名和流量。
+#### ndots:5：一个短域名要查好几次
+
+Pod 的 `/etc/resolv.conf` 默认长这样（以 `default` 命名空间为例）：
+
+```text
+search default.svc.cluster.local svc.cluster.local cluster.local
+options ndots:5
+```
+
+`ndots:5` 的规则是：**域名里的点少于 5 个，就先当成相对域名，依次拼上 search 域去查**；全部失败后，才按原名查一次。所以：
+
+- 查集群内的 `api`（0 个点）：依次尝试 `api.default.svc.cluster.local` → `api.svc.cluster.local` → `api.cluster.local` → `api.`，命中就停；同 namespace 的短域名通常第一次就中，跨 namespace 才多查几次；
+- 查外部域名 `api.example.com`（2 个点）：`api.example.com.default.svc.cluster.local` → `api.example.com.svc.cluster.local` → `api.example.com.cluster.local` → `api.example.com`，前三次都是无效查询。
+
+单次调用看不出问题，但外部域名多的集群，CoreDNS 的 QPS 会被放大几倍；外部域名越多，无效查询越多，解析延迟也跟着涨（每次 NXDOMAIN 都是一次往返）。它本身不会直接造成 5 秒超时，但会把 UDP 53 的并发和 conntrack 压力放大，丢包时更容易踩到 resolver 的超时重试。
+
+**怎么处理**：
+
+- 外部域名写 FQDN，末尾带点：`api.example.com.`，resolver 不再拼 search 域；
+- 对外部调用为主的工作负载，在 `dnsConfig` 里把 `ndots` 调小（常见 2 或 1），代价是集群内的短域名会先按全名查一次，再回退到 search 域；
+- 同时裁掉用不到的 search 域，减少尝试次数；
+- 集群内短域名为主的服务保持默认 5，不要一刀切调小。
+
+#### NodeLocal DNSCache：先在本机命中
+
+CoreDNS 是集群级 Deployment，所有 Pod 的 DNS 都打到它；集群一大，QPS 和网络往返都压在它身上。NodeLocal DNSCache 的做法是**在每个节点跑一个 DNS 缓存**（DaemonSet），监听链路本地地址 `169.254.20.10:53`，kubelet 把 Pod 的 cluster DNS 指向它：
+
+```text
+Pod → 169.254.20.10（本机缓存）
+        命中 → 直接返回
+        未命中 → 转发给 CoreDNS（kube-dns Service）→ 回填缓存
+```
+
+好处有三个：
+
+- **延迟**：命中走本机，不用跨节点到 CoreDNS；
+- **减压**：稳定服务名的缓存命中率很高，CoreDNS 的 QPS 能降一个量级（命中率高时）；
+- **抗抖动**：CoreDNS 短暂不可用时，缓存里的记录还能继续服务；Pod 到本机缓存的这一段也不经过 ClusterIP DNAT，少了一层 conntrack 和 UDP 丢包风险。
+
+代价是多一个 DaemonSet（资源很小）、缓存有 TTL（TTL 内可能拿到旧记录）、`169.254.20.10` 这个链路本地地址要在 CNI / 网络策略里放行。
+
+#### PrivateZone：内部域名不要写死 IP
+
+云上的 RDS、OSS、中间件都有自己的内网域名，但很多人图省事直接写 IP。问题是这些 IP 会变：RDS 主备切换、实例迁移、OSS 接入点调整，写死的 IP 某天就失效，排查时还容易误判成网络问题。
+
+PrivateZone 是 VPC 内的私有 DNS：建一个私有 zone（比如 `internal.example.com`），把 RDS、内部服务的记录放进去，关联到 VPC；VPC 内的 ECS / Pod 查这个域名时，由 VPC DNS 解析到内网地址，公网查不到。
+
+- **RDS**：用连接地址而不是 IP，主备切换后域名不变，只改解析记录；
+- **OSS**：用内网 endpoint（`oss-cn-xxx-internal.aliyuncs.com`），流量走 VPC 内部，不经过 NAT 和公网；
+- **跨 VPC**：多个 VPC 可以关联同一个 PrivateZone，调用方用同一个域名；
+- **公私分离**：同名域名可以 VPC 内解析到内网地址、公网解析到公网地址。
+
+一个容易踩的坑：CoreDNS 常见配置是 `forward . /etc/resolv.conf`（或直接写 VPC DNS），用的是节点上的 VPC DNS；如果把它改成 `8.8.8.8` 之类的公网 DNS，PrivateZone 就解析不到了。要保证 CoreDNS 的上游还是 VPC DNS（阿里云是 `100.100.2.136` / `100.100.2.138` 这类地址），或者显式 `forward` 到它。
+
+#### 收紧出网前，先放行 DNS
+
+出网策略从"全放行"切到"默认拒绝"时，最常见的翻车是**业务端口和 DNS 一起拒了**。表现不是"某个接口不通"，而是所有域名都解析失败，日志里一片 `no such host` / `i/o timeout`，看起来像整个集群挂了。
+
+落地顺序应该是：
+
+1. **先放行 DNS**：Pod → CoreDNS（`kube-system` 里的 kube-dns Pod）的 UDP/TCP 53；用了 NodeLocal DNSCache 的，放行到 `169.254.20.10:53`；
+2. **再放行 CoreDNS 自己的出网**：CoreDNS 要能到 VPC DNS 或你的上游 DNS，否则所有 Pod 一起挂；
+3. **最后收紧业务出网**：按域名 / IP 白名单逐条放行，观察一段时间再收口。
+
+两个细节：  
+- **UDP 和 TCP 53 都要放**：DNS 主要走 UDP，响应被截断时（大记录、DNSSEC）会回退到 TCP，只放 UDP 会遇到"小域名能解析、大记录解析失败"；
+- **放行对象选 kube-dns Pod**：用 `namespaceSelector` + `podSelector`，不要拿 ClusterIP 去写 `ipBlock`，DNAT 和策略的先后顺序没有统一保证（后面的 NetworkPolicy 一节有展开）。
+
+验证就三步：进 Pod `dig` 一个集群内域名和外部域名；看 CoreDNS 的 QPS / NXDOMAIN / SERVFAIL；再看 NetworkPolicy 的 drop 日志（Calico / Cilium 都能看到具体是哪条策略拦的）。
 
 ## 网络治理：四层模型
 
@@ -711,15 +754,12 @@ kubelet / kubectl / CI-CD（VPC 内直连，或本地经 VPN / 专线进来）
 | 谁能管       | 云平台控制台 / IaC                | k8s API                  |
 | 能力         | L3/L4，有状态，可引用其他安全组   | L3/L4 白名单，只有 allow |
 | overlay 模式 | Pod 继承节点安全组                | 按 Pod 标签精细控制      |
-| ENI 模式     | 可给 Pod 绑独立安全组（视云厂商） | 同样生效，两者串联       |
 
 一个包要**同时**通过安全组和 NetworkPolicy 才能到达 Pod：安全组管"谁能进这张网卡"，NetworkPolicy 管"哪个 Pod 能访问哪个 Pod"。排障时先看安全组（连接超时、ICMP 通但 TCP 不通，优先怀疑安全组），再看策略。
 
-网络 ACL 是无状态的：放行入方向不代表放行回程，必须双向都配，生产上很容易在这里漏掉临时端口。
-
 ### 本质：声明式的 L3/L4 白名单
 
-NetworkPolicy 只是一个 API 对象，描述"谁可以访问谁"的期望状态，自己不执行任何东西；真正把规则落进内核的是 CNI——calico 的 Felix 翻译成 iptables + ipset，Cilium 翻译成 BPF Map。所以第一条排查方向永远是 CNI 支不支持：flannel 原生不支持，写了也不生效。
+NetworkPolicy 只是一个 API 对象，描述"谁可以访问谁"的期望状态，自己不执行任何东西；真正把规则落进内核的是 CNI——calico 的 Felix 翻译成 iptables + ipset，Cilium 翻译成 BPF Map。所以第一条排查方向永远是 CNI 支不支持
 
 ### NetworkPolicy 的四条关键语义
 
