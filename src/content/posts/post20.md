@@ -175,8 +175,6 @@ kubectl get endpointslice -l kubernetes.io/service-name=web
 
 #### ingress资源
 
-**一、ingress 的层级定位**
-
 前面我们讲了 service：service 是一份声明（yaml），由 kube-proxy 真正执行，工作在**网络4层（IP+端口）**，负责把一个应用的多个 POD 副本"聚合成一个稳定的访问入口"，并且只在集群**内部**生效。
 
 可 service 有两个天生的短板：
@@ -203,79 +201,9 @@ ingress 就是为了解决"**外部用户如何通过域名/URL路径，访问�
 
 跟 service 一样，**ingress 本身也只是一份声明（一段 yaml），自己不会转发流量**。真正干活的7层代理叫 **ingress controller**（如 ingress-nginx、Traefik，底层通常还是个 nginx），它才是实际运行的负载均衡器。二者的关系和"service(声明) + kube-proxy(执行者)"完全对称。
 
-**二、从输入 URL 到后端服务的完整流程**
-
-为了讲清楚，我们用一个具体场景：你在集群部署了博客后端 `blog-api`（监听 8080，起了3个副本，配了同名 service `blog-api`），并写了一条 ingress 规则——"`a.com/api/*` 转发给 `blog-api` 的 8080 端口"。现在用户在浏览器输入 `https://a.com/api/health` 回车，发生了什么？
-
-**第1步：DNS 解析**
-浏览器先查 DNS，把域名 `a.com` 解析成一个 IP。这个 IP 通常就是 ingress controller 对外暴露的地址：
-- 云上一般是 ingress controller 的 `LoadBalancer` 类型 service 分配到的外部 IP；
-- 自建集群可能是某个节点的 IP + `NodePort`，直接用的节点 IP。
-总之，这个 IP 指向的是 **ingress controller 所在的 Pod**，而不是你的应用 Pod。
-
-**第2步：建立 TCP 连接 + TLS 握手（HTTPS）**
-浏览器与该 IP 的 443 端口建立 TCP 连接，然后进行 TLS 握手。ingress controller 上配置的证书（可以来自 cert-manager 自动签发，或手动挂的 Secret）会返回给浏览器，双方协商出加密通道。如果是 HTTP 则跳过 TLS，直接到 80 端口。
-
-**第3步：发送 HTTP 请求**
-浏览器发出 HTTP 请求，关键字段包括：
-- `Host: a.com`（请求的是哪个域名）
-- `Path: /api/health`（请求路径）
-- `Method: GET` 等。
-注意：这俩字段（Host + Path）正是 ingress 能做7层路由的"原材料"——纯 service 是看不到这些的。
-
-**第4步：请求到达 ingress controller**
-数据包到达 ingress controller 的 Pod。它通常以 Deployment 部署，里面跑着一个真正的7层代理（如 nginx），监听 80/443。
-
-**第5步：ingress controller 匹配路由规则（7层路由核心）**
-ingress controller 启动后，会通过前面讲过的 **list-watch 机制持续监听 API Server 上的 Ingress 资源**。当你 `kubectl apply` 那条 ingress 规则时，controller 就把规则翻译成自己内部的代理配置（比如 nginx 的 `server`/`location`），并 reload 生效。
-所以当请求到来，根据 `Host: a.com` + `Path: /api/health` 一查，命中规则："`a.com/api/*` → service `blog-api` 的 8080 端口"。**这一步就是 ingress 比 service 强的地方——它能读懂 HTTP 域名和路径。**
-
-**第6步：定位后端 service（ClusterIP）**
-ingress controller 现在知道目标是一个叫 `blog-api` 的 service、端口 8080。在集群里，`blog-api` 这个 service 有一个**虚拟 IP（ClusterIP，例如 10.96.0.20）**和映射端口。ingress controller 把请求的目标地址设为 `10.96.0.20:8080`，**建立新的TCP连接**，准备转发。
-
-**第7步：四层负载均衡——把 ClusterIP 换成某个 POD 的 IP**
-转发包进入ingress-controller所在节点的内核，然后在路由决策前被节点上的转发规则拦下——这些规则是 kube-proxy watch Service/Endpoints 后生成的，作用就一件事：把目标 `10.96.0.20:8080` 换成某个真实 POD 的 `IP:8080`。
-
-kube-proxy 常见的有 iptables 和 ipvs 两种工作模式，负载均衡的实现方式不一样：
-
-- **iptables 模式（默认）**：转发包在根据内核中的iptables规则链匹配这个cluster-ip,然后每个后端POD写一条 iptables 的 DNAT 规则，并把它们串成一条"概率链"。以 `blog-api` 有 3 个健康副本为例：
-  - 第 1 条：以 1/3 的概率命中，把目标 DNAT 成 POD-1（`10.244.1.15:8080`）；没命中（剩 2/3）就继续往下；
-  - 第 2 条：在剩下的流量里以 1/2 的概率命中，DNAT 成 POD-2（`10.244.2.23:8080`）；没命中就继续；
-  - 第 3 条：无条件（100%）命中，DNAT 成 POD-3（`10.244.3.7:8080`）。
-  
-缺点：新连接的分配没有顺序保证，短时间内连接分布可能抖动；遇上长连接时，不均衡会更明显。
-
-- **ipvs 模式**：同样转发包根据内核中的iptables规则链匹配这个cluster-ip,然后kube-proxy 用 Linux 内核的 LVS（IP Virtual Server）来干活。它为 `blog-api` 的 ClusterIP:Port 建一个"虚拟服务"，下面挂 3 个真实服务器（就是 3 个 POD 的 IP:Port），以下是常见的调度算法：
-  - `rr`（轮询 round-robin）：请求一个一个轮流分给各 POD；
-  - `lc`（最少连接 least connection）：优先发给当前连接数最少的 POD；
-  - `sh`（源地址哈希 source hashing）：同一客户端 IP 总落到同一 POD，实现**会话保持**；
-  ipvs 是内核态转发、性能远高于 iptables，集群 service 数量很大时推荐开启。
-
-**补充**： 无论是iptables还是ipvs模式，再进行DNAT时，cluster-ip->pod-ip的这条记录关系都会写到conntrack里面，后续这条连接上的所有包都不走规则链了，直接通过conntrack进行转发，回程包也是一样。但是对于eBPF模式，一般来说在这个场景下是不需要conntrack，因为它自带连接追踪，但在其他场景下，Cilium依旧需要conntrack。
-
-**eBPF 模式（Cilium kube-proxy replacement）**：思路是不再维护"一大片规则表"，而是把转发逻辑编译成小程序，挂到内核的关键挂载点上执行。Cilium 以 CNI 身份部署、开启 kube-proxy replacement 后，节点上可以不装 kube-proxy。回到我们的场景：ingress controller 这个 pod 发起 `connect(10.96.0.20:8080)` 时，挂在该节点 socket 层的 eBPF 程序（connect hook）当场查 BPF map 里的 Service 表、选好 POD，把连接目标直接改写成 `10.244.x.x:8080`（svc.endpoint里面的真实pod-ip），SYN 出协议栈时就已经不指向 ClusterIP；没走 socket 层的流量（比如集群外部进入的包），在包进入节点后由网卡 TC 层的 eBPF 程序做同样的改写，全程不经过 iptables 规则链。
-
-它相对前两种模式的优势：
-- **查找是哈希表 O(1)**：iptables 模式每个包都要沿规则链逐条匹配，Service 上千后开销线性增长；eBPF 一次 map 查找就定位到后端。
-- **更新是原子改 map**：Endpoints 一变，iptables 模式要重写整张表，规模大时会明显卡顿；eBPF 只改对应表项，不影响现有连接。
-- 调度算法更多样，比如 `maglev` 一致性哈希：后端扩缩容时受影响的连接最少，比 ipvs 的 `sh` 更平滑。
-
-代价是排障方式全变了：`iptables-save`、`ipvsadm -Ln` 里看不到转发规则，得改用 `cilium service list`（Service 到后端的映射）、`cilium bpf lb list`（LB 表项）、`hubble observe`（逐条流观测）；而且 eBPF 程序跑在内核态，出问题影响面比用户态进程大，升级内核或 Cilium 前要确认兼容性。
-
-不管用哪种方式，最终效果一致：从 `blog-api` 的多个 Endpoint 里挑出一个 POD 的真实 IP:端口（如 `10.244.1.15:8080`），把目标地址改写掉——iptables/ipvs 是在内核网络栈里做 **DNAT（目标地址转换）**，eBPF 的 socket 层则是在连接建立前就把目标定死。DNAT 发生时会顺带写入内核的 **conntrack 连接跟踪表**，同一连接后续的包按记录改写，回包自动反向还原，不必再查一遍规则。
-
-**第8步：到达 POD 网络（CNI）**
-如果pod不和网关在一个节点。改写后的包，通过集群网络插件（CNI，如 Calico、Flannel、Cilium）提供的网络，跨节点路由到目标 POD 所在节点，再送进具体的容器。`blog-api` 容器里监听 8080 的进程收到请求。
-
-**第9步：应用处理并返回响应**
-`blog-api` 处理 `/api/health`，生成响应体（比如 `{"status":"ok"}`）。
-
-**第10步：响应原路返回**
-响应沿原路径回去：容器 →（CNI 网络）→ 节点 → conntrack 连接跟踪按记录做反向 NAT 还原地址 → ingress controller →（经 TLS 加密）→ 浏览器。浏览器收到 `{"status":"ok"}`，渲染或处理。
-
 #### cert-manager：自动化证书的第三方控制器
 
-第2步 TLS 握手里那张证书从哪来？手动流程是：`openssl` 生成私钥和 CSR → 提交给 CA（或 Let's Encrypt 网站）→ 拿到证书 → `kubectl create secret tls` 存成 Secret → ingress 的 `tls` 字段引用它。这套流程有两个必翻车的点：**证书会过期**（Let's Encrypt 只有 90 天），忘了续期业务直接 TLS 报错；**每加一个域名都要人肉走一遍**。cert-manager 就是把这件事变成"声明 + 调谐"的控制器。
+前面 TLS 握手用到的证书从哪来？手动流程是：`openssl` 生成私钥和 CSR → 提交给 CA（或 Let's Encrypt 网站）→ 拿到证书 → `kubectl create secret tls` 存成 Secret → ingress 的 `tls` 字段引用它。这套流程有两个必翻车的点：**证书会过期**（Let's Encrypt 只有 90 天），忘了续期业务直接 TLS 报错；**每加一个域名都要人肉走一遍**。cert-manager 就是把这件事变成"声明 + 调谐"的控制器。
 
 **核心 CRD 声明意图**（和 ingress 一样，自己不干活，只写 yaml）：
 
