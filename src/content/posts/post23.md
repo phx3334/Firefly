@@ -661,7 +661,7 @@ kubelet / kubectl / CI-CD（VPC 内直连，或本地经 VPN / 专线进来）
 
 ### DNS 治理
 
-DNS 治理的核心就三件事：**减少无效查询、把查询拦近、别把地址写死**；再叠加一条：收紧出网前先放行 DNS。
+DNS 治理的核心就三件事：**减少无效查询、把查询拦近、别把地址写死**；
 
 #### ndots:5：一个短域名要查好几次
 
@@ -672,18 +672,16 @@ search default.svc.cluster.local svc.cluster.local cluster.local
 options ndots:5
 ```
 
-`ndots:5` 的规则是：**域名里的点少于 5 个，就先当成相对域名，依次拼上 search 域去查**；全部失败后，才按原名查一次。所以：
+`ndots:5` 的规则是：**域名里的点少于 5 个，就先当成相对域名，依次拼上 search 域去查**；全部失败后，才按原名查一次,这样做可以方便我们在集群内通信时，用短域名就行了。
 
 - 查集群内的 `api`（0 个点）：依次尝试 `api.default.svc.cluster.local` → `api.svc.cluster.local` → `api.cluster.local` → `api.`，命中就停；同 namespace 的短域名通常第一次就中，跨 namespace 才多查几次；
 - 查外部域名 `api.example.com`（2 个点）：`api.example.com.default.svc.cluster.local` → `api.example.com.svc.cluster.local` → `api.example.com.cluster.local` → `api.example.com`，前三次都是无效查询。
 
-单次调用看不出问题，但外部域名多的集群，CoreDNS 的 QPS 会被放大几倍；外部域名越多，无效查询越多，解析延迟也跟着涨（每次 NXDOMAIN 都是一次往返）。它本身不会直接造成 5 秒超时，但会把 UDP 53 的并发和 conntrack 压力放大，丢包时更容易踩到 resolver 的超时重试。
+单次调用看不出问题，但外部域名多的集群，CoreDNS 的 QPS 会被放大几倍；外部域名越多，无效查询越多，解析延迟也跟着涨。
 
 **怎么处理**：
 
 - 外部域名写 FQDN，末尾带点：`api.example.com.`，resolver 不再拼 search 域；
-- 对外部调用为主的工作负载，在 `dnsConfig` 里把 `ndots` 调小（常见 2 或 1），代价是集群内的短域名会先按全名查一次，再回退到 search 域；
-- 同时裁掉用不到的 search 域，减少尝试次数；
 - 集群内短域名为主的服务保持默认 5，不要一刀切调小。
 
 #### NodeLocal DNSCache：先在本机命中
@@ -696,53 +694,12 @@ Pod → 169.254.20.10（本机缓存）
         未命中 → 转发给 CoreDNS（kube-dns Service）→ 回填缓存
 ```
 
-好处有三个：
-
-- **延迟**：命中走本机，不用跨节点到 CoreDNS；
-- **减压**：稳定服务名的缓存命中率很高，CoreDNS 的 QPS 能降一个量级（命中率高时）；
-- **抗抖动**：CoreDNS 短暂不可用时，缓存里的记录还能继续服务；Pod 到本机缓存的这一段也不经过 ClusterIP DNAT，少了一层 conntrack 和 UDP 丢包风险。
-
 代价是多一个 DaemonSet（资源很小）、缓存有 TTL（TTL 内可能拿到旧记录）、`169.254.20.10` 这个链路本地地址要在 CNI / 网络策略里放行。
 
 #### PrivateZone：内部域名不要写死 IP
-
-云上的 RDS、OSS、中间件都有自己的内网域名，但很多人图省事直接写 IP。问题是这些 IP 会变：RDS 主备切换、实例迁移、OSS 接入点调整，写死的 IP 某天就失效，排查时还容易误判成网络问题。
-
-PrivateZone 是 VPC 内的私有 DNS：建一个私有 zone（比如 `internal.example.com`），把 RDS、内部服务的记录放进去，关联到 VPC；VPC 内的 ECS / Pod 查这个域名时，由 VPC DNS 解析到内网地址，公网查不到。
-
-- **RDS**：用连接地址而不是 IP，主备切换后域名不变，只改解析记录；
-- **OSS**：用内网 endpoint（`oss-cn-xxx-internal.aliyuncs.com`），流量走 VPC 内部，不经过 NAT 和公网；
-- **跨 VPC**：多个 VPC 可以关联同一个 PrivateZone，调用方用同一个域名；
-- **公私分离**：同名域名可以 VPC 内解析到内网地址、公网解析到公网地址。
-
-一个容易踩的坑：CoreDNS 常见配置是 `forward . /etc/resolv.conf`（或直接写 VPC DNS），用的是节点上的 VPC DNS；如果把它改成 `8.8.8.8` 之类的公网 DNS，PrivateZone 就解析不到了。要保证 CoreDNS 的上游还是 VPC DNS（阿里云是 `100.100.2.136` / `100.100.2.138` 这类地址），或者显式 `forward` 到它。
-
-#### 收紧出网前，先放行 DNS
-
-出网策略从"全放行"切到"默认拒绝"时，最常见的翻车是**业务端口和 DNS 一起拒了**。表现不是"某个接口不通"，而是所有域名都解析失败，日志里一片 `no such host` / `i/o timeout`，看起来像整个集群挂了。
-
-落地顺序应该是：
-
-1. **先放行 DNS**：Pod → CoreDNS（`kube-system` 里的 kube-dns Pod）的 UDP/TCP 53；用了 NodeLocal DNSCache 的，放行到 `169.254.20.10:53`；
-2. **再放行 CoreDNS 自己的出网**：CoreDNS 要能到 VPC DNS 或你的上游 DNS，否则所有 Pod 一起挂；
-3. **最后收紧业务出网**：按域名 / IP 白名单逐条放行，观察一段时间再收口。
-
-两个细节：  
-- **UDP 和 TCP 53 都要放**：DNS 主要走 UDP，响应被截断时（大记录、DNSSEC）会回退到 TCP，只放 UDP 会遇到"小域名能解析、大记录解析失败"；
-- **放行对象选 kube-dns Pod**：用 `namespaceSelector` + `podSelector`，不要拿 ClusterIP 去写 `ipBlock`，DNAT 和策略的先后顺序没有统一保证（后面的 NetworkPolicy 一节有展开）。
-
-验证就三步：进 Pod `dig` 一个集群内域名和外部域名；看 CoreDNS 的 QPS / NXDOMAIN / SERVFAIL；再看 NetworkPolicy 的 drop 日志（Calico / Cilium 都能看到具体是哪条策略拦的）。
+`PrivateZone`是阿里云这类公有云提供的**私有域名解析服务**：域名只在你关联的 VPC 里面生效，你可以在里面录入 A 记录：RDS、Redis、中间件等内网域名 → 内网私网 IP。VPC 里的 ECS、Pod 查询这个域名.像 RDS 主备切换、实例迁移、底层运维迁移实例，**内网私网 IP 有可能变，但域名不变**。多VPC也可以共享一个`PrivateZone`
 
 ## 网络治理：四层模型
-
-云上网络治理不是"写几条 NetworkPolicy"就完了，而是四层各管一段：
-
-| 层         | 手段                              | 作用范围   | 状态                     | 谁维护        |
-| ---------- | --------------------------------- | ---------- | ------------------------ | ------------- |
-| 云边界     | 安全组 / 网络 ACL                 | ENI / 子网 | 安全组有状态，ACL 无状态 | 云平台 / 运维 |
-| Pod 东西向 | NetworkPolicy                     | Pod        | 白名单，只有 allow       | 应用 / 平台   |
-| 七层       | Ingress / 服务网格 / WAF          | 应用流量   | L7 规则                  | 平台 / 安全   |
-| 租户       | namespace + 配额 + 独立集群 / VPC | 租户       | -                        | 平台          |
 
 ### 安全组与 NetworkPolicy 的分工
 
@@ -759,7 +716,7 @@ PrivateZone 是 VPC 内的私有 DNS：建一个私有 zone（比如 `internal.e
 
 ### 本质：声明式的 L3/L4 白名单
 
-NetworkPolicy 只是一个 API 对象，描述"谁可以访问谁"的期望状态，自己不执行任何东西；真正把规则落进内核的是 CNI——calico 的 Felix 翻译成 iptables + ipset，Cilium 翻译成 BPF Map。所以第一条排查方向永远是 CNI 支不支持
+NetworkPolicy 只是一个 API 对象，描述"谁可以访问谁"的期望状态，自己不执行任何东西；真正把规则落进内核的是 CNI——calico 的 Felix 翻译成 iptables + ipset，Cilium 翻译成 BPF Map。
 
 ### NetworkPolicy 的四条关键语义
 
