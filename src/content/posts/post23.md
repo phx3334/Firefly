@@ -723,11 +723,9 @@ NetworkPolicy 只是一个 API 对象，描述"谁可以访问谁"的期望状�
 | 语义                                 | 说明                                                                                                                                             |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 没有策略 = 全通                      | 只有被策略 `podSelector` 选中的 Pod 才受限；一旦被某条 Ingress 策略选中，入站就变成"默认拒绝，只放开规则里写的"                                  |
-| 只能 allow，没有 deny                | 多条策略选中同一 Pod 时取并集。"拒绝"只能靠不写 allow 实现——所以落地顺序永远是先铺"默认拒绝"的伞                                                 |
+| 只能 allow，没有 deny                | 多条策略选中同一 Pod 时取并集。"拒绝"只能靠不写 allow 实现                               |
 | namespaceSelector 匹配标签，不是名字 | 每个 namespace 带 `kubernetes.io/metadata.name=<名字>`；`namespaceSelector: {}` 匹配所有 namespace（含 kube-system）                             |
 | 同一 from 元素内 AND，多个元素 OR    | `namespaceSelector` + `podSelector` 写在同一个 `from` 元素里 = "那个 ns 里带这个标签的 Pod"；拆成两个元素 = 两种来源都放行。这是最高频的配置事故 |
-
-还有一个联动点：**别拿 ClusterIP 去匹配 `ipBlock`**——官方明确 DNAT 发生在策略处理之前还是之后"未定义"，不同 CNI 实现不一致，不能依赖；而且 ClusterIP 网段里根本没有可路由的地址，要写后端 Pod 的 CIDR，或者直接用 `podSelector`。
 
 ### 落地顺序：先关门，再开窗
 
@@ -745,8 +743,8 @@ metadata:
   name: default-deny-ingress
   namespace: prod
 spec:
-  podSelector: {}
-  policyTypes: [Ingress]
+  podSelector: {}    #选中pro命名空间所有pod
+  policyTypes: [Ingress] #定义入站策略，由于没有定义出站规则，默认所有请求全部拒绝
 ---
 # ② 跨 namespace：只放行 frontend 里带 app=web 的 Pod 访问 api:8080
 apiVersion: networking.k8s.io/v1
@@ -901,23 +899,6 @@ L7 策略（按 HTTP 方法 / 路径放行）Cilium 也支持，但要把流量�
 - **策略规模**：calico 的 ipset、cilium 的 BPF Map 都有内存上限，几千条策略要评估节点内存。
 
 监控四件事：vSwitch IP 使用率、ENI 分配失败次数、conntrack 使用率、NAT 连接数与带宽。
-
-### 可观测与成本
-
-- **VPC flow log**：看 ENI 层面的 accept / reject，overlay 模式下看不到 Pod IP；
-- **Hubble / cilium monitor**：看 Pod 级流量和策略裁决，排障效率最高；
-- **SLB 访问日志**：看状态码、后端响应时间、健康检查；
-- **成本**：跨 AZ 流量、NAT 处理费、LB 规格、flow log 存储，四项最容易在账单上失控。
-
-## 速查：几个容易混的概念
-
-- **veth 对**：纯软件模拟的网线，两端各在一个 netns。Pod 有自己的 netns，宿主机是另一个 netns，靠 veth 对打通；
-- **隧道**：把一种网络包整个塞进另一种网络包的"数据"部分，让内层流量借外层网络的路走，从而跨越原本走不通、或不该感知它的网络；
-- **cni0 vs veth 直连**：cni0 是网桥，同节点走二层、有广播域、路由粒度是整段 /24；veth 直连是三层、每 Pod 一条 /32 路由、没有广播域；
-- **ClusterIP ping 不通**：它是虚拟地址，不落在任何网卡上，只处理 TCP / UDP 的 DNAT；iptables 模式下 ICMP 没有对应规则，通常不通——这是常见现象，不是协议保证；
-- **Pod CIDR vs Service CIDR**：前者是真实分配到 Pod 网卡的地址，后者是纯虚拟的 Service 地址，两段不能重叠；
-- **overlay vs ENI**：前者 VPC 只看到节点 IP，后者 Pod IP 就是 VPC IP；
-- **安全组 vs NetworkPolicy**：前者绑网卡、云平台管、有状态；后者绑 Pod、k8s 管、只有 allow，两者串联生效。
 
 ## 一张总表收尾
 
