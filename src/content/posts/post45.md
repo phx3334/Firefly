@@ -896,16 +896,15 @@ spec:
 关键点：
 
 - **EDS 只解决“网关 → 后端 Pod”这一跳**：Envoy 的 cluster 类型是 EDS，端点列表由 istiod 推送，里面是 Pod IP:Port，不是 ClusterIP；所以这一段不需要 kube-proxy / eBPF 做 Service DNAT；
-- **外部 → 网关这一段没变**：LoadBalancer Service 仍然存在，云 LB 到网关 Pod 的这一跳可能经过 kube-proxy，也可能由云 LB 直接打到 Pod IP，取决于云厂商的 LB 模式；
+- **外部 → 网关这一段没变**： 
 - **CNI 仍在转发**：Envoy 把包发到 Pod IP 后，跨节点仍然走 Calico / Cilium / Flannel 的路由或隧道，eBPF/CNI 没有消失，只是不参与 Service VIP 的负载均衡；
 - **源 IP 变了**：后端看到的源 IP 是 ingressgateway 的 Pod IP，不是外部客户端 IP；要保留客户端 IP 用 X-Forwarded-For，NetworkPolicy 也要放行网关 Pod。
 
-验证就三条命令：
+验证命令：
 
 ```text
 istioctl proxy-config cluster  <ingressgateway-pod> -n istio-system   # 看 cluster 类型是不是 EDS
 istioctl proxy-config endpoint <ingressgateway-pod> -n istio-system   # 看端点是不是后端 Pod IP
-istioctl proxy-config route    <ingressgateway-pod> -n istio-system   # 看 VS 落成的路由
 ```
 
 ### A/B 测试：灰度的姊妹场景
