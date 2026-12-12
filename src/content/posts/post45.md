@@ -381,6 +381,18 @@ Istio 的流量治理全靠几类 CR，按"流量从哪进、到哪去"理解它
     └─ istio-ingressgateway / egressgateway：独立的 Envoy Deployment，管南北向流量
 ```
 
+这套链路里的 xDS 不是单个协议，而是一组按 Envoy 配置层级拆开的 API，常见的有五类：
+
+| xDS | 全称 | 管什么 |
+| --- | --- | --- |
+| LDS | Listener Discovery Service | Envoy 监听哪些端口 / 协议 |
+| RDS | Route Discovery Service | 请求按什么规则路由 |
+| CDS | Cluster Discovery Service | 后端服务集群、负载均衡策略 |
+| **EDS** | **Endpoint Discovery Service** | **集群里具体的 Pod IP:Port 列表** |
+| SDS | Secret Discovery Service | 证书 / 密钥 |
+
+Envoy 的配置层级就是 `Listener → Route → Cluster → Endpoint`，EDS 在最底下：**它只回答“这个 cluster 背后现在有哪些可用的 Pod IP:Port”**。istiod watch Kubernetes 的 Service / Endpoints / EndpointSlice，把端点变化翻译成 EDS 推给 Envoy；Envoy 拿到 Pod IP 后直接建连，所以负载均衡发生在 Pod 之间，不经过 Service ClusterIP，也不需要 kube-proxy / eBPF 在这一跳做 DNAT。后文 DestinationRule 说“Envoy 通过 EDS 直接拿到后端 Pod IP”，依据就在这里。
+
 三个直观的推论：
 
 - **CR 是说明书，Envoy 是工人**：改 CR 只是改了说明书，工人们（所有 Envoy）拿到新版说明书才真正改变行为——所以配置下发有秒级延迟，不是改完立即生效。
@@ -570,7 +582,7 @@ spec:
 **什么时候才需要 ipvs**：ipvs 的价值是大规模普通应用的连接分摊——几万个后端、百万级连接时，iptables 每包遍历规则链扛不住，ipvs 的哈希表才有意义。所以策略很简单：
 
 - **没有接入服务网格的普通应用**：流量只能靠 kube-proxy 执行四层调度，连接多、后端多的集群才把 iptables 换成 ipvs；
-- **已接入网格的流量**：客户端 Envoy 通过 EDS 直接拿到后端 Pod IP 并**直连**，根本不走 Service 的 ClusterIP，ipvs 的会话表对这段流量完全不参与——此时**不需要再为它启用 ipvs 调度策略**，负载均衡决策全部交给 Istio 七层。
+- **已接入网格的流量**：客户端 Envoy 通过 EDS（前文「CR与Envoy」讲过，就是端点发现）直接拿到后端 Pod IP 并**直连**，根本不走 Service 的 ClusterIP，ipvs 的会话表对这段流量完全不参与——此时**不需要再为它启用 ipvs 调度策略**，负载均衡决策全部交给 Istio 七层。
 
 换句话说，网格内 kube-proxy 退化成"只会把非网格流量送进 Service VIP"的基础设施，**分活的大权在客户端 Envoy 手里**。
 
@@ -867,6 +879,34 @@ spec:
 | 门内路线 | VirtualService ×2 | 规则 → 下发给这个 Envoy 的路由表 | 进门后转发给谁？ |
 | 目的地策略 | DestinationRule ×2 | 规则 → 下发给**发起调用一侧**的 Envoy | 到了目标怎么连（版本子集 / 负载均衡 / 熔断）？ |
 | 翻译工头 | istiod | 控制平面 | Watch CR → 翻译成 xDS → 下发，不碰流量 |
+
+### 数据路径：ingressgateway 怎么到达后端 Pod
+
+规则讲完，回到包本身。外部请求进门后，数据路径是：
+
+```text
+外部客户端
+  → CLB / NodePort（这一段仍可能经过 kube-proxy，或由云 LB 直连网关 Pod）
+  → istio-ingressgateway 的 Envoy
+  → 按 VirtualService 选中 cluster
+  → 从 EDS 拿到后端 Pod IP:Port，直接建连
+  → 后端 Pod
+```
+
+关键点：
+
+- **EDS 只解决“网关 → 后端 Pod”这一跳**：Envoy 的 cluster 类型是 EDS，端点列表由 istiod 推送，里面是 Pod IP:Port，不是 ClusterIP；所以这一段不需要 kube-proxy / eBPF 做 Service DNAT；
+- **外部 → 网关这一段没变**：LoadBalancer / NodePort Service 仍然存在，云 LB 到网关 Pod 的这一跳可能经过 kube-proxy，也可能由云 LB 直接打到 Pod IP，取决于云厂商的 LB 模式；
+- **CNI 仍在转发**：Envoy 把包发到 Pod IP 后，跨节点仍然走 Calico / Cilium / Flannel 的路由或隧道，eBPF/CNI 没有消失，只是不参与 Service VIP 的负载均衡；
+- **源 IP 变了**：后端看到的源 IP 是 ingressgateway 的 Pod IP，不是外部客户端 IP；要保留客户端 IP 用 X-Forwarded-For，NetworkPolicy 也要放行网关 Pod。
+
+验证就三条命令：
+
+```text
+istioctl proxy-config cluster  <ingressgateway-pod> -n istio-system   # 看 cluster 类型是不是 EDS
+istioctl proxy-config endpoint <ingressgateway-pod> -n istio-system   # 看端点是不是后端 Pod IP
+istioctl proxy-config route    <ingressgateway-pod> -n istio-system   # 看 VS 落成的路由
+```
 
 ### A/B 测试：灰度的姊妹场景
 
