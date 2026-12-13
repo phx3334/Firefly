@@ -481,6 +481,8 @@ VXLAN、BGP 这些是**数据面的实现手段**，CNI 是**调用这些手段�
 
 **IPAM**：按 block 动态分配，不是给每个节点静态切 PodCIDR。默认的 calico-ipam 不看 Node 的 `podCIDR` 字段，自己维护一个全局 IPPool（就是建集群时给 Pod 的网段，如 `10.244.0.0/16`），再切成 block 按需分配：节点上第一个 Pod 要 IP 时，calico-ipam 发现本地没有可用 block，就从 IPPool 里挑一个空闲 block（默认 /26，64 个地址）绑定到本节点，写成 IPAMBlock 对象（记录归属节点、CIDR 和已分配的 IP）；之后这个节点的 Pod 都从这块里分，用完再申请下一块。节点删除或 block 空了，由 calico-kube-controllers 回收。blockSize 可以在 IPPool 里改（IPv4 默认 26），节点密度大就调小提高利用率，代价是 block 数量和路由条目变多。和 flannel 每节点固定一块 /24 相比，这种方式对 Pod 密度差异更友好，地址利用率更高。
 
+**除了上述策略也可以采取云厂商IPAM,这个pod ip获取方式已经在上文说过了**
+
 **数据面模式**：
 
 | 模式        | 原理                                              | 适用                       |
@@ -519,13 +521,54 @@ VXLAN、BGP 这些是**数据面的实现手段**，CNI 是**调用这些手段�
 
 | 组件            | 位置                | 职责                                                                                                        |
 | --------------- | ------------------- | ----------------------------------------------------------------------------------------------------------- |
-| cilium-agent    | 每节点 DaemonSet    | 核心大脑：watch apiserver 拿 Pod / Service / NetworkPolicy，把策略编译成 BPF 程序写入内核，管理 BPF Map     |
-| Cilium Operator | 集群级 Deployment   | 干"每集群一次"的活：给节点分配 PodCIDR（写进 CiliumNode CRD）、处理节点事件；不参与转发，短暂挂掉集群照常跑 |
-| CNI 插件        | 每节点 /opt/cni/bin | kubelet 调它配网，它通过 REST API 找本节点 Agent 要 IP、注册 Endpoint                                       |
-| Hubble          | 附加组件            | 可观测层：实时看服务间流量、策略命中的 drop，相当于给 eBPF 装了个"行车记录仪"                               |
+| cilium-agent    | 每节点 DaemonSet    | 核心执行者：watch apiserver 拿 Pod / Service / NetworkPolicy，编译并加载 BPF 程序、维护 BPF Map，兼 CNI 后端与指标、Hubble 采集 |
+| Cilium Operator | 集群级 Deployment   | 干"每集群一次"的活：IPAM 分配、identity 回收、CRD 与节点事件；不参与转发，短暂挂掉集群照常跑              |
+| CNI 插件        | 每节点 /opt/cni/bin | kubelet 调它配网，它通过本地 API 找本节点 Agent 要 IP、注册 Endpoint                                        |
+| Hubble server   | 内置于 agent        | 把 BPF 数据面产生的事件组装成 flow，存本节点内存 ring buffer，对外提供 gRPC 查询                            |
+| Hubble Relay    | 集群级 Deployment   | 汇总所有节点 Hubble server 的流，CLI / UI 只连它一个端点，集群视图靠它拼出来                                |
+| Hubble UI       | 集群级 Deployment   | Web 界面：服务依赖图、flow 列表、策略命中，数据来自 Relay                                                   |
 
 Agent 的核心数据结构是两样东西：**BPF Map**（内核哈希表，存 endpoint、service、策略规则，查找 O(1)）和 **BPF 程序**（挂在网卡 tc 层 / 容器 veth 上，每个包执行）。
 
+#### Agent 与 Operator：谁干节点上的活，谁干集群级的活
+
+这一对最容易混。先给结论：**agent 挂了，本节点新建 Pod 建不起来，但已经在跑的 Pod 网络不会断；operator 挂了完全不影响转发和策略，只影响「新东西」的创建**
+
+**cilium-agent（每节点）是唯一真正干活的人**：
+
+- **数据面**：启动时把 eBPF 程序编译加载到内核（veth / 网卡 tc 的 ingress、egress 钩子，还有 socket 层 hook），之后策略、Service、NAT 的变化都表现为改 BPF Map 内容或替换程序，而不是改 iptables 链；
+- **状态同步**：watch apiserver 的 Pod / Service / Endpoints / NetworkPolicy / Node，把期望状态翻译成 endpoint、ipcache、policy、services 这几张 Map 的内容，`cilium-dbg bpf ...` 看到的表就是它的产物；
+- **CNI 后端**：kubelet 调 `/opt/cni/bin` 里的插件，插件再经本地 API 找 agent 要 IP、建 veth、注册 Endpoint，真正配网的是 agent；
+- **本节点观测**：暴露 `cilium_*` 指标、健康检查、`cilium-dbg status`，并内置 Hubble server 采集 flow。
+
+**Cilium Operator只做「每集群一次」的事**：
+
+- **IPAM**：cluster-pool 模式下给节点分配 PodCIDR 写进 CiliumNode CRD；ENI / Azure IPAM 模式下管理云上地址池和网卡创建回收；
+- **垃圾回收**：清理没人引用的 CiliumIdentity、节点删除后残留的 endpoint 与 IP 记录；
+- **CRD 与节点生命周期**：注册 / 升级 Cilium 系列 CRD，处理节点加入、删除事件；
+- **可选控制器**：Ingress Controller、Gateway API 等集群范围的控制逻辑。
+
+它挂掉的症状很典型：**现有流量、策略、Service 全正常，但新节点分不到地址、identity 回收停摆**，新 Pod 卡在 `ContainerCreating` 或 `Pending`。
+
+**IPAM**:
+- **Cluster Pool（默认模式）**：由 Cilium Operator 管理集群级总 CIDR（如 `10.0.0.0/16`），节点加入时为其静态分配固定掩码的独立 Pod CIDR（默认 `/24`）并写入 `CiliumNode`。每节点单条聚合路由，架构简单。
+- **Multi-Pool（多地址池模式）**：支持通过 `CiliumPodIPPool` CRD 定义多个独立的 IP 池，可按命名空间（Namespace）或 Pod 注解（Annotation）分配不同网段；支持动态追加新池与按需扩缩。calico新版IPAM支持的功能和这个也差不多，只是实现方式不同。
+- **flannel模式**：和**Cluster Pool（默认模式）**策略几乎一样，只是权威是`kube-controller-manager`。适合原集群本就是由`kube-controller-manager`来管理podCIDR的。
+- 也支持云厂商IPAM
+
+#### Hubble的可观测性
+
+**flow 从哪来**：Hubble 不抓包，数据是数据面 BPF 程序在转发和策略裁决时"顺手"上报的。前面组件表里的 Hubble server 内置于每个 cilium-agent，消费本节点 perf/ring buffer 里的数据面事件，再用 endpoint 补上 namespace、Pod、workload、identity 等元数据，组装成一条条 Flow；Relay 汇总所有节点的流，CLI / UI 只连 Relay 一个端点。
+
+```text
+BPF 程序（veth tc / socket hook）
+  ▼ 观测到的事件：新建连接、策略裁决、DNS、L7 请求
+perf/ring buffer → cilium-agent：补元数据、组装 Flow
+  ▼
+本节点 ring buffer（Hubble server）→ Hubble Relay → CLI / UI / gRPC
+```
+
+verdict（这某条流量做出的最终处置结果）来源于eBPF程序的处理结果，能够获得处置的结果和异常的原因，`tcpdump`只能看到结果。
 #### Endpoint 与 Identity：Cilium 怎么"认"一个 Pod
 
 Cilium 不按 IP 管理对象，而是两个抽象：
@@ -550,9 +593,7 @@ Pod A eth0
   ▼
 node2 入站：lxc-yyy 的 BPF 程序（ingress）再做一次策略检查 → 直送 Pod B
 ```
-
-和 flannel / calico 的差异：
-
+### 总结
 |              | flannel             | calico                     | cilium                                   |
 | ------------ | ------------------- | -------------------------- | ---------------------------------------- |
 | 数据面       | 内核 vxlan 模块     | 内核路由表                 | **eBPF 程序 + BPF Map**                  |
