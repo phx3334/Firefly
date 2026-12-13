@@ -710,7 +710,7 @@ kubelet / kubectl / CI-CD（VPC 内直连，或本地经 VPN / 专线进来）
 
 ingress controller 启动后，会通过前面讲过的 **list-watch 机制持续监听 API Server 上的 Ingress 资源**。当你 `kubectl apply` 那条 ingress 规则时，controller 就把规则翻译成自己内部的代理配置（比如 nginx 的 `server` / `location`），并 reload 生效。
 
-所以当请求到来，根据 `Host: a.com` + `Path: /api/health` 一查，命中规则："`a.com/api/*` → service `blog-api` 的 8080 端口"。**这一步就是 ingress 比 service 强的地方——它能读懂 HTTP 域名和路径。**
+所以当请求到来，根据 `Host: a.com` + `Path: /api/health` 一查，命中规则："`a.com/api/*` → service `blog-api` 的 8080 端口"。
 
 **第 6 步：定位后端 service（ClusterIP）**
 
@@ -754,7 +754,7 @@ kube-proxy 常见的有 iptables 和 ipvs 两种工作模式，负载均衡的�
 
 **顺带一个常见疑惑：Pod 之间能 ping 通，ping ClusterIP 却不通**
 
- ClusterIP 是虚拟地址，没有网卡承载：ClusterIP只是记录在iptables规则链里面，`daddr == ClusterIP`，然后跳转到对应的负载均衡链，做 DNAT 到后端 Pod。
+内核路由表里面并没有这么一个ClusterIP地址。ClusterIP只是记录在iptables规则链里面，`daddr == ClusterIP`，然后跳转到对应的负载均衡链，做 DNAT 到后端 Pod。
 
 所以验证 Service 别用 `ping`，用 `nc -zv 10.96.0.20 8080` 或 `curl`。顺带把两种失败分开看：**connection refused（立刻失败）**说明 Endpoints 是空的，kube-proxy 写了 REJECT 规则，属于"没有后端"；**timeout（一直等）**才是规则、路由或安全组没通。
 
