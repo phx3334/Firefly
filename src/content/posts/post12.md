@@ -270,7 +270,6 @@ tag  nginx:1.27
 **部署与拉取**
 
 - **部署写 digest，不写 tag**：`image: harbor.corp.local/app/blog-api@sha256:...`。digest 不可变，回滚就是把旧 digest 填回去；显式 digest 时 K8s 默认 `imagePullPolicy: IfNotPresent`，内容锁死又不用每次去 registry 问。
-- **准入策略兜底**：Kyverno / OPA Gatekeeper 直接拒绝 `latest` 和不带 digest 的镜像。靠人自觉写 YAML 一定会有漏网的。
 - **拉取收敛到内网**：节点统一走内网 registry 或 VPC endpoint，别让节点出公网拉镜像；大镜像用 DaemonSet 预拉或在节点预热，避免扩容时几十个节点同时打 registry。
 - **业务节点不用 `imagePullPolicy: Always`**：每个容器启动都去 registry 查一次 tag，registry 抖动会直接拖慢甚至卡住启动，`Always` 只留给调试 `latest` 的场景。
 
@@ -279,8 +278,6 @@ tag  nginx:1.27
 - **按 digest 验签**：cosign 等签名工具绑定的是 digest，tag 改了签名立刻对不上——digest 既是版本锚点，也是安全锚点。
 - **annotation 写全**：`org.opencontainers.image.revision` 填 git commit、`.source` 填仓库地址，线上出问题能从 digest 反查到具体哪次提交。
 - **registry GC 只回收没人引用的 blob**：被任一 manifest 引用的层不会被删，所以清理旧版本只需删 tag，不用怕删坏共享层；反过来，删 tag 不会立刻释放磁盘，要等 GC。
-
-**关于 `docker commit`**：生产不用它产镜像——不可复现、没有构建历史、层里带着运行时的日志和缓存，体积大还无法审计。它唯一正当的用途是排障时把现场容器固化成镜像，方便事后拉起复现；定制镜像一律走 Dockerfile + CI 构建。
 
 ### OCI 是什么
 
