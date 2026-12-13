@@ -754,7 +754,7 @@ kube-proxy 常见的有 iptables 和 ipvs 两种工作模式，负载均衡的�
 
 **顺带一个常见疑惑：Pod 之间能 ping 通，ping ClusterIP 却不通**
 
-内核路由表里面并没有这么一个ClusterIP地址。ClusterIP只是记录在iptables规则链里面，`daddr == ClusterIP`，然后跳转到对应的负载均衡链，做 DNAT 到后端 Pod。
+clusterip并没有绑定veth这么一个虚拟网卡，内核路由表里面并没有这么一个ClusterIP地址。ClusterIP只是记录在iptables规则链里面，`daddr == ClusterIP`，然后跳转到对应的负载均衡链，做 DNAT 到后端 Pod。
 
 所以验证 Service 别用 `ping`，用 `nc -zv 10.96.0.20 8080` 或 `curl`。顺带把两种失败分开看：**connection refused（立刻失败）**说明 Endpoints 是空的，kube-proxy 写了 REJECT 规则，属于"没有后端"；**timeout（一直等）**才是规则、路由或安全组没通。
 
