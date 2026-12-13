@@ -275,7 +275,7 @@ tag  nginx:1.27
 
 **安全与审计**
 
-- **按 digest 验签**：cosign 等签名工具绑定的是 digest，tag 改了签名立刻对不上——digest 既是版本锚点，也是安全锚点。
+- **按 digest 验签**：签名工具绑定的是 digest，tag 改了签名立刻对不上——digest 既是版本锚点，也是安全锚点。
 - **annotation 写全**：`org.opencontainers.image.revision` 填 git commit、`.source` 填仓库地址，线上出问题能从 digest 反查到具体哪次提交。
 - **registry GC 只回收没人引用的 blob**：被任一 manifest 引用的层不会被删，所以清理旧版本只需删 tag，不用怕删坏共享层；反过来，删 tag 不会立刻释放磁盘，要等 GC。
 
