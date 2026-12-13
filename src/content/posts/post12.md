@@ -222,8 +222,6 @@ docker run -p 8888:80 -d -v /test:/aaa --name test centos:7 tail -f /dev/null
 | manifest | JSON：一个 config descriptor + layers 数组，每项含 `mediaType` / `digest` / `size` | 把 config 和各层绑成一个镜像 |
 | index（manifest list） | JSON：若干 manifest descriptor，每个带 `platform`（os / architecture / variant） | 多架构入口 |
 
-关键点：**layer 是差量，不是全量快照**。`FROM ubuntu` 那层是 ubuntu 的全套文件，后面 `apt install nginx` 那层只有新增和改动的文件。`docker history` 看到的每一行就是一层，层越多、层内文件越大，镜像越大。
-
 **多架构是怎么工作的**：`nginx:latest` 在 registry 里其实是一个 index，分别指向 amd64、arm64 等平台的 manifest。x86 节点和 M 系列 Mac 拉到的是不同的 manifest，但 tag 一样——这就是 `--platform` 参数会影响拉取结果的原因。
 
 ### tag、ref、digest、annotation
@@ -242,28 +240,17 @@ docker run -p 8888:80 -d -v /test:/aaa --name test centos:7 tail -f /dev/null
 - **ref 的完整语法**：`[registry[:port]/]repository[:tag][@digest]`。tag 和 digest 可以并存（`nginx:1.27@sha256:...`），解析时 **digest 优先**，tag 只是给人看的。
 - **annotation**：OCI 规范约定的元数据，buildkit/buildx 会自动写入 `org.opencontainers.image.created`（构建时间）、`.source`（源码仓库）、`.revision`（git commit）、`.version` 等。生产用途是**溯源**：线上跑着的镜像能直接查到对应 commit，SBOM、签名验证、自动升级判断也都依赖这些元数据。
 
-```bash
-# 查看本地镜像的 digest（只有从 registry 拉下来或推上去过的才有 RepoDigests，本地 build 的为空）
-docker inspect nginx:1.27 --format '{{json .RepoDigests}}'
-# 查看多架构 index 里各平台的 manifest digest
-docker buildx imagetools inspect nginx:1.27
-```
-
 ### OCI 是什么
 
-**OCI（Open Container Initiative）是一个标准化组织**，2015 年由 Docker 牵头成立、现隶属 Linux 基金会。它要解决的核心问题只有一个：**容器的镜像格式和运行时不能被某一家公司的实现绑死**。
+**OCI（Open Container Initiative）是一个标准化组织，解决容器的镜像格式和运行时不能被某一家公司的实现绑死**。
 
 落地为三份规范：
 
 | 规范 | 定义了什么 | 典型实现 |
 | --- | --- | --- |
 | image-spec | 镜像格式：manifest / config / layer / index 的 schema 和 mediaType | docker build、buildkit、podman build、kaniko |
-| runtime-spec | 运行时行为：如何把 rootfs + `config.json` 变成一个运行中的容器 | runc、crun、youki |
-| distribution-spec | registry 的 HTTP API：`/v2/...` 的 pull / push / 发现接口 | Docker Registry、Harbor、ECR/GCR/ACR |
-
-意义直接体现在 Kubernetes 上：K8s 1.24 移除 dockershim 后直接对接 containerd，业务镜像完全不受影响，靠的是 image-spec；Harbor 和云厂商 registry 之间能自由搬运镜像，靠的是 distribution-spec；runc 能无缝替换成 crun，靠的是 runtime-spec。
-
-一个容易困惑的细节：Docker 早期用自己的 mediaType（`application/vnd.docker.distribution.manifest.v2+json`），OCI 是 `application/vnd.oci.image.manifest.v1+json`。现代 registry 两套都兼容，Docker 24+ 默认也开始产出 OCI 格式，所以现在两者基本可以混用。
+| runtime-spec | 运行时行为：如何把 rootfs + `config.json` 变成一个运行中的容器 | runc |
+| distribution-spec | registry 的 HTTP API：`/v2/...` 的 pull / push / 发现接口 | Docker Registry、Harbor |
 
 ### 镜像与容器的关系
 
