@@ -300,18 +300,6 @@ tag  nginx:1.27
 | `IfNotPresent` | 本地镜像里已有这个引用就直接用，完全不联系 registry | 不可变 tag 或 digest 部署，生产默认选择 |
 | `Never` | 只用本地镜像，绝不去 registry 拉 | 离线集群、DaemonSet 预拉、`ctr images import` 导入后的节点 |
 
-### OCI 是什么
-
-**OCI（Open Container Initiative）是一个标准化组织，解决容器的镜像格式和运行时不能被某一家公司的实现绑死**。
-
-落地为三份规范：
-
-| 规范 | 定义了什么 | 典型实现 |
-| --- | --- | --- |
-| image-spec | 镜像格式：manifest / config / layer / index 的 schema 和 mediaType | docker build、buildkit、podman build、kaniko |
-| runtime-spec | 运行时行为：如何把 rootfs + `config.json` 变成一个运行中的容器 | runc |
-| distribution-spec | registry 的 HTTP API：`/v2/...` 的 pull / push / 发现接口 | Docker Registry、Harbor |
-
 ### 镜像与容器的关系
 
 **镜像是只读的静态模板，容器是镜像的一个运行实例，一对多（1:N）。**
@@ -430,6 +418,12 @@ ENTRYPOINT ["/app/worker"]
 - 多次FROM即多阶段构建，这样可以大幅减少镜像体积，比如说构建go可执行文件需要下载go环境，但是构建完成后其实只需要可执行文件就行，多阶段构建只引用之前构建的有用的东西
 - “COPY --from=builder /src/server/configs /app/configs”实际上最终的镜像也只会保存/app/configs这一份文件，最终阶段前构建的文件都会自动删除
 - ENTRYPOINT ["/app/api"]表示用exec（shell的内置命令）的方式运行容器内的第一个进程，如果不采用[]形式，而是ENTRYPOINT /app/api那么会隐式地转交给shell解释器执行，第一个进程就是shell解释器。也可以ENTRYPOINT ["sh", "-c", "exec /app/api --port $PORT"]这样既可以用shell解释器能够执行的变量展开（比如$HOME），管道符，第一个进程又是/app/api。信号可以不经过shell解释器直达/app/api
+
+**怎么避免构建出太多层**：层数只由「会改动文件系统的指令」决定——`RUN`、`COPY`、`ADD` 各产出一层，`FROM` 自带基础镜像那一堆层，`ENV`、`WORKDIR`、`ARG` 这类只改元数据的不算。所以控制层数就是控制这三类指令的数量。
+
+具体做法：把同一件事的多条命令合成一条 `RUN`，并且**安装和清理必须在同一条里**，比如 `RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*`——清理放到下一条 `RUN` 的话，上一层的缓存文件还在，只是被白障遮住，体积一点没少；`COPY` 按变化频率分次拷，依赖清单（`go.mod`、`package.json`）先进、源码后进，这样改代码不会让依赖层失效，多一两层换缓存命中是划算的；`.dockerignore` 先把 `node_modules`、`.git` 挡在外面，否则 `COPY . .` 会把它们直接固化成层；真正决定最终镜像层数的是多阶段构建，前几十层全留在构建阶段，最终镜像只剩 `COPY --from` 出来的那几个产物层。
+
+但层数不是越少越好，这是另一个常见误区。把所有命令塞进一条巨型 `RUN`，层数确实少了，缓存粒度也一起没了——改一行代码就要重装全部依赖，构建从几十秒变成几分钟；层太大还会让 pull 失去增量能力，只缺几 MB 也得整层传。合理目标是**层数够用、依赖层稳定命中缓存、任何一层里不残留垃圾**，最终镜像一般十几层以内就够。`--squash` 看似能一次合并所有层，实际是把历史层压成一坨，缓存全部作废、镜像不可复现，生产里不用它。
 
 ## FAQ
 ### sh、bin/bash、exec三者执行命令的区别

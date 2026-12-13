@@ -10,7 +10,6 @@ lang: '中文'
 ---
 
 
-
 ## cgroup
 ### 定义
 cgroup（Control Groups，控制组）是 Linux 内核提供的一种**对进程组进行资源限制、统计和控制**的机制。
@@ -102,7 +101,6 @@ cat /sys/fs/cgroup/system.slice/docker-<容器ID>.scope/cpu.max
 **补充** 默认宿主机中的/proc/<PID>/root ──► 指向容器内的 merged 目录
 ### 小结
 一句话：**namespace 决定容器"看到"什么，cgroup 决定容器"能用"多少**，两者都是 Linux 内核原生的能力，Docker 只是把它们包装成了好用的命令。
-
 
 ## OCI
 OCI 全称 Open Container Initiative（开放容器协议），目的是把容器技术里各家各实现的部分沉淀成通用标准，目前有三份规范：**runtime-spec**（怎么跑容器）、**image-spec**（镜像长什么样）、**distribution-spec**（镜像怎么分发）。
@@ -206,7 +204,6 @@ nerdctl run -d nginx                              # nerdctl：containerd 官方�
 | 会不会拉镜像 | ❌ | ✅ | ✅（转交 containerd） |
 | 直接被 k8s 使用 | ❌ | ✅（CRI） | ❌ |
 | 类比 | 执行者（干活的手） | 管家（统筹调度） | 前台（接待用户） |
-
 
 ## 为什么k8s抛弃了dockerd
 **背景时间线**：k8s 在 1.20（2020.12）宣布弃用 `dockershim`（kubelet 里专门对接 docker 的胶水模块），给了 4 个版本的过渡期，1.24（2022.5）正式移除。之后的 k8s 集群**不再内置 docker 支持**。
