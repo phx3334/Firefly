@@ -421,13 +421,13 @@ ENTRYPOINT ["/app/worker"]
 
 **怎么避免构建出太多层**：层数只由「会改动文件系统的指令」决定——`RUN`、`COPY`、`ADD` 各产出一层，`FROM` 自带基础镜像那一堆层，`ENV`、`WORKDIR`、`ARG` 这类只改元数据的不算。所以控制层数就是控制这三类指令的数量。
 
-具体做法：把同一件事的多条命令合成一条 `RUN`，并且**安装和清理必须在同一条里**，比如 `RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*`——清理放到下一条 `RUN` 的话，上一层的缓存文件还在，只是被白障遮住，体积一点没少；`COPY` 按变化频率分次拷，依赖清单（`go.mod`、`package.json`）先进、源码后进，这样改代码不会让依赖层失效，多一两层换缓存命中是划算的；`.dockerignore` 先把 `node_modules`、`.git` 挡在外面，否则 `COPY . .` 会把它们直接固化成层；真正决定最终镜像层数的是多阶段构建，前几十层全留在构建阶段，最终镜像只剩 `COPY --from` 出来的那几个产物层。
+具体做法：把同一件事的多条命令合成一条 `RUN`，并且**安装和清理必须在同一条里**，比如 `RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*`；`COPY` 按变化频率分次拷，依赖清单（`go.mod`、`package.json`）先进、源码后进，这样改代码不会让依赖层失效，多一两层换缓存命中是划算的；`.dockerignore` 先把 `node_modules`、`.git` 挡在外面，否则 `COPY . .` 会把它们直接固化成层；真正决定最终镜像层数的是多阶段构建，前几十层全留在构建阶段，最终镜像只剩 `COPY --from` 出来的那几个产物层。
 
 但层数不是越少越好，这是另一个常见误区。把所有命令塞进一条巨型 `RUN`，层数确实少了，缓存粒度也一起没了——改一行代码就要重装全部依赖，构建从几十秒变成几分钟；层太大还会让 pull 失去增量能力，只缺几 MB 也得整层传。合理目标是**层数够用、依赖层稳定命中缓存、任何一层里不残留垃圾**，最终镜像一般十几层以内就够。
 
 ## FAQ
 ### sh、bin/bash、exec三者执行命令的区别
-**sh 与 /bin/bash**：是两种 shell 解释器。`sh` 在多数镜像里是 POSIX shell 的软链接（alpine 里指向 ash），只支持 POSIX 语法子集，轻量；`/bin/bash` 功能更全（数组、`[[ ]]`、进程替换等），但体积大且 alpine 镜像默认不带。bash 能跑 sh 脚本，反之不一定。Dockerfile 里 `RUN sh -c "..."` 和 `RUN bash -c "..."` 的区别就在这里——镜像里没有 bash 时后者直接报错。
+**sh 与 /bin/bash**：是两种 shell 解释器。`sh` 在多数镜像里是 POSIX shell 的软链接（alpine 里指向 ash），只支持 POSIX 语法子集，轻量；`/bin/bash` 功能更全，但体积大且 alpine 镜像默认不带。bash 能跑 sh 脚本，反之不一定。Dockerfile 里 `RUN sh -c "..."` 和 `RUN bash -c "..."` 的区别就在这里——镜像里没有 bash 时后者直接报错。
 
 **exec**：是 shell 的**内置命令**，作用是「用目标程序顶替当前 shell 进程」——PID 不变，但 shell 已经被替换掉了，不再存在父子关系。
 
@@ -438,4 +438,4 @@ ENTRYPOINT ["/app/worker"]
 | `sh -c "/app/api"`（不用 exec） | sh，`/app/api` 是它的子进程  | 先到 sh，sh 默认不转发 → 应用收不到优雅退出信号，10 秒后被 SIGKILL 强杀 |
 | `sh -c "exec /app/api"`         | `/app/api` 本身（顶替了 sh） | 直达应用，可以正常做清理后退出                                          |
 
-这也解释了正文里 ENTRYPOINT 的两种写法：`["/app/api"]` 的 exec 形式本身就以 `/app/api` 为 PID 1；而 shell 形式想拿到同样的信号行为，就得在中间加 `exec`。
+这也解释了正文里 ENTRYPOINT 的两种写法：`["/app/api"]` 的 exec 形式本身就以 `/app/api` 为 PID 1；而 shell 形式就得在中间加 `exec`。
