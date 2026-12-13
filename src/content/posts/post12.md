@@ -242,15 +242,15 @@ tag  nginx:1.27
 
 **一次 pull 到底发生了什么**：很多人默认 `docker pull` 相当于浏览器下载一个文件——请求一个地址，拿回一个 `nginx.tar`。实际上 registry 里没有「镜像文件」这个对象，也没有「返回整个镜像」的接口，一次 pull 是一串小请求，每次只要回一个 JSON 或者一个按 digest 命名的 tar。
 
-第一步是鉴权。对 `/v2/` 下任何接口的首次请求都会收到 401，响应头里带 `WWW-Authenticate: Bearer realm=...,service=...,scope=repository:library/nginx:pull`，客户端拿这串信息去 token 服务换一个短期 token，再把原请求重放一遍。所以 `docker login` 不是「登录一次就长期有效」，每次 pull 都会重新换一次 token。
+第一步是鉴权。对 `/v2/` 下任何接口的首次请求都会收到 401，响应头里带 `WWW-Authenticate: Bearer realm=...,service=...,scope=repository:library/nginx:pull`，客户端拿这串信息去 token 服务换一个短期 token，再把原请求重放一遍。所以 `docker login` 不是「登录一次就长期有效」，如果token过期，pull或者push时都会重新换一次 token。
 
-第二步解析 tag。`GET /v2/library/nginx/manifests/1.27`，Accept 头里声明自己能解析哪几种格式；如果回来的是 index，客户端按当前节点的 os/arch 挑一个，得到真正的 manifest digest。第三步按这个 digest 取 manifest，里面只有两样东西：一个 config descriptor、一个 layer descriptor 数组；再取一次 config blob，才拿到 `Env`、`Cmd` 这些。这三步传的都是几 KB 的文本，走完客户端才第一次知道镜像分了几层、每层多大。
+第二步解析 tag。`GET /v2/library/nginx/manifests/1.27`，Accept 头里声明自己能解析哪几种格式；如果回来的是 index，客户端按当前节点的 os/arch 挑一个，得到真正的 manifest digest。第三步按这个 digest 取 manifest，里面只有两样东西：一个 config descriptor、一个 layer descriptor 数组；再取一次 config blob，才拿到 `Env`、`Cmd` 这些镜像启动时runtime 要读的核心配置。
 
-第四步才是真正的大流量。客户端先查本地 content store（containerd 是 `/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/<digest>`），同 digest 的层已经存在就整层跳过，`docker pull` 输出里那些 `Already exists` 就是命中；缺的层按 `GET /v2/library/nginx/blobs/<layer digest>` 并发下载，边下边算 sha256，对不上 descriptor 里的 digest 立刻丢弃报错；下完再按 config 里的 `rootfs.diff_ids` 校验解压后的内容，交给 snapshotter 解压成 overlay2 的层目录。`Pull complete` 一行对应一个层。
+第四步才是真正的大流量。客户端先查本地 content store（containerd 是 `/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/<digest>`），同 digest 的层已经存在就整层跳过，`docker pull` 输出里那些 `Already exists` 就是命中；缺的层按 `GET /v2/library/nginx/blobs/<layer digest>` 并发下载，边下边算 sha256，对不上 descriptor 里的 digest 立刻丢弃报错；下完再按 config 里的 `rootfs.diff_ids` 校验解压后的内容，交给 snapshotter 解压成 overlay2 ，构成 overlay 的 lower 层链。
 
 所以一次 pull 的账单是：1 次换 token + 1 次 tag 解析 + 1 次 manifest + 1 次 config + N 次 layer blob，N 通常几个到几十个。registry 侧对应的只是 tag 目录下的一行 digest 链接文件，和 `blobs/sha256/` 下按摘要存放的那些对象——覆盖 tag 就改那一行链接，blob 一个不动。
 
-由此能推出一批生产里会踩的点：层数就是请求数，几百个节点同时扩容时 registry 扛的是「层数 × Pod 数」的并发 GET，不是「镜像个数」，所以构建出大量碎层的镜像对 registry 很不友好；下载是并发的，带宽和 QPS 会同时打满；失败是逐层的，已下完的层留在 content store，重试只补缺的那几层，所以第二次通常快得多；用 digest 部署时连 tag 解析这一步都省了，镜像在本地就完全不碰网络，这就是「显式 digest 时 K8s 默认 `IfNotPresent`」背后真实发生的事；
+由此能推出一批生产里会踩的点：层数就是请求数，几百个节点pull registry 扛的是「层数 × Pod 数」的并发 GET，不是「镜像个数」，所以构建出大量碎层的镜像对 registry 很不友好；带宽和 QPS 会同时打满；
 
 ### tag、ref、digest、annotation
 
@@ -263,7 +263,7 @@ tag  nginx:1.27
 | ref | `harbor.corp.local/library/nginx:1.27@sha256:9b2f...` | 完整拉取地址：registry + repository + tag/digest | — |
 | annotation | `org.opencontainers.image.revision=abc123` | OCI 定义的元数据键值对 | 不影响层内容，但会改变承载它的 manifest/index 的 digest |
 
-- **tag 无内容约束**：`docker push` 同名 tag 直接覆盖，registry 不做校验，`latest` 尤其危险，K8s 对 latest 默认 `imagePullPolicy: Always` 就是为了缓解这个问题，但不同节点在不同时间仍可能拉到不同内容。
+- **tag 无内容约束**：`docker push` 同名 tag 直接覆盖，registry 不做校验
 - **digest 内容派生**：manifest 中任一字节变化，manifest digest 全变。所以 **用 digest 部署 = 内容锁死**，这是生产环境唯一可靠的版本锁定方式。
 - **ref 的完整语法**：`[registry[:port]/]repository[:tag][@digest]`。tag 和 digest 可以并存（`nginx:1.27@sha256:...`），解析时 **digest 优先**，tag 只是给人看的。
 - **annotation**：OCI 规范约定的元数据，buildkit/buildx 会自动写入 `org.opencontainers.image.created`（构建时间）、`.source`（源码仓库）、、`.version` 等。线上跑着的镜像能直接查到对应元数据。
@@ -299,8 +299,6 @@ tag  nginx:1.27
 | `Always` | 每次创建/重启容器都去 registry 解析一次 tag；本地已有同 digest 的层就复用，不重复下载 | 调试 `latest`、要求内容强一致 |
 | `IfNotPresent` | 本地镜像里已有这个引用就直接用，完全不联系 registry | 不可变 tag 或 digest 部署，生产默认选择 |
 | `Never` | 只用本地镜像，绝不去 registry 拉 | 离线集群、DaemonSet 预拉、`ctr images import` 导入后的节点 |
-
-一个真实的事故模式：用 tag `v1.2.3` 部署，之后重新覆盖 push，滚动更新时部分节点因 `IfNotPresent` 命中旧缓存 → 同一个 Deployment 的不同 Pod 跑着不同代码，排查时看到的版本号还都一样，极难定位。**解法只有两条：tag 不可变 + 生产用 digest 部署。**
 
 ### OCI 是什么
 
