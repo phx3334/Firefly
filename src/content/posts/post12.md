@@ -222,6 +222,23 @@ docker run -p 8888:80 -d -v /test:/aaa --name test centos:7 tail -f /dev/null
 | manifest | JSON：一个 config descriptor + layers 数组，每项含 `mediaType` / `digest` / `size` | 把 config 和各层绑成一个镜像 |
 | index（manifest list） | JSON：若干 manifest descriptor，每个带 `platform`（os / architecture / variant） | 多架构入口 |
 
+**四个部件之间全是"按 digest 指过去"的指针**，镜像本质是一张内容寻址的有向图：
+
+```text
+tag  nginx:1.27
+ └─(唯一可变的一条边)─> index digest（单架构镜像没有这层，直接是 manifest digest）
+                          ├─ platform=amd64 ─> manifest digest
+                          └─ platform=arm64 ─> manifest digest
+                                                 ├─> config descriptor ─> config blob
+                                                 │      └─ rootfs.diff_ids：每层解压后的 sha256
+                                                 └─> layer descriptor × N ─> layer blob（压缩 tar）
+```
+
+- **每条边都是一个 descriptor**：`mediaType + digest + size` 三件套，digest 就是 registry 里那个 blob 的 sha256，路径形如 `/v2/<repo>/blobs/sha256:<digest>`。registry 不存"镜像"，只存一堆按内容命名的 blob，加一张 tag 映射表。
+- **tag 只是映射表的键**：`push` 同名 tag 等于改这张表的指向，所有 blob 一个都不动，所以覆盖 tag 是零成本的——这正是它危险的原因。
+- **两种 digest 不要混**：layer descriptor 里的是**压缩后** tar 的 sha256（传输与存储校验用），config 里 `rootfs.diff_ids` 是**解压后**内容的 sha256（运行时校验用），同一层这两个值必然不同。
+- **共享是天然的**：内容一字不差就是同一个 digest、同一个 blob，两个镜像共用 base 层不需要任何额外机制；反过来改一个字节，从那一层往上的 manifest digest 全部作废。
+
 **多架构是怎么工作的**：`nginx:latest` 在 registry 里其实是一个 index，分别指向 amd64、arm64 等平台的 manifest。x86 节点和 M 系列 Mac 拉到的是不同的 manifest，但 tag 一样——这就是 `--platform` 参数会影响拉取结果的原因。
 
 ### tag、ref、digest、annotation
@@ -235,10 +252,35 @@ docker run -p 8888:80 -d -v /test:/aaa --name test centos:7 tail -f /dev/null
 | ref | `harbor.corp.local/library/nginx:1.27@sha256:9b2f...` | 完整拉取地址：registry + repository + tag/digest | — |
 | annotation | `org.opencontainers.image.revision=abc123` | OCI 定义的元数据键值对 | 不影响层内容，但会改变承载它的 manifest/index 的 digest |
 
-- **tag 无内容约束**：`docker push` 同名 tag 直接覆盖，registry 不做校验，所以 "v1.2.3 被重新覆盖" 完全可能发生。`latest` 尤其危险，K8s 对 latest 默认 `imagePullPolicy: Always` 就是为了缓解这个问题，但不同节点在不同时间仍可能拉到不同内容。
-- **digest 内容派生**：manifest 中任一字节（任一层 digest、任一 config 字段、annotation）变化，manifest digest 全变。所以 **用 digest 部署 = 内容锁死**，这是生产环境唯一可靠的版本锁定方式。
+- **tag 无内容约束**：`docker push` 同名 tag 直接覆盖，registry 不做校验，`latest` 尤其危险，K8s 对 latest 默认 `imagePullPolicy: Always` 就是为了缓解这个问题，但不同节点在不同时间仍可能拉到不同内容。
+- **digest 内容派生**：manifest 中任一字节变化，manifest digest 全变。所以 **用 digest 部署 = 内容锁死**，这是生产环境唯一可靠的版本锁定方式。
 - **ref 的完整语法**：`[registry[:port]/]repository[:tag][@digest]`。tag 和 digest 可以并存（`nginx:1.27@sha256:...`），解析时 **digest 优先**，tag 只是给人看的。
-- **annotation**：OCI 规范约定的元数据，buildkit/buildx 会自动写入 `org.opencontainers.image.created`（构建时间）、`.source`（源码仓库）、`.revision`（git commit）、`.version` 等。生产用途是**溯源**：线上跑着的镜像能直接查到对应 commit，SBOM、签名验证、自动升级判断也都依赖这些元数据。
+- **annotation**：OCI 规范约定的元数据，buildkit/buildx 会自动写入 `org.opencontainers.image.created`（构建时间）、`.source`（源码仓库）、、`.version` 等。线上跑着的镜像能直接查到对应元数据。
+
+### 生产实践
+
+**构建与推送**
+
+- **tag 只当人类标签，不承担版本语义**：统一格式 `<服务>-<semver>-<git短sha>`，如 `blog-api-1.4.2-9f3c1ab`；`latest` 只做"当前稳定版"的别名，任何部署都不引用它。
+- **禁止覆盖已发布 tag**：覆盖后新节点拉新内容、老节点还是旧内容，同一个 tag 跑着两个版本，排障时看 tag 永远对不上。Harbor 打开 tag 不可变策略，从机制上堵死。
+- **base 镜像固定到 digest**：`FROM alpine@sha256:...`。用 `FROM alpine:3.20` 的话，上游 tag 一动，第二天构建出来所有层的 diff_id 全变，缓存全失效、镜像无法复现。
+- **构建产物只认 digest**：push 完成后取 digest（`docker buildx imagetools inspect`）写进 GitOps 仓库或制品库，部署环节只引用它。
+- **多架构一次推**：`buildx build --platform linux/amd64,linux/arm64 --push` 生成一个 index，节点按自己架构拉对应 manifest，不用人工维护两套 tag。
+
+**部署与拉取**
+
+- **部署写 digest，不写 tag**：`image: harbor.corp.local/app/blog-api@sha256:...`。digest 不可变，回滚就是把旧 digest 填回去；显式 digest 时 K8s 默认 `imagePullPolicy: IfNotPresent`，内容锁死又不用每次去 registry 问。
+- **准入策略兜底**：Kyverno / OPA Gatekeeper 直接拒绝 `latest` 和不带 digest 的镜像。靠人自觉写 YAML 一定会有漏网的。
+- **拉取收敛到内网**：节点统一走内网 registry 或 VPC endpoint，别让节点出公网拉镜像；大镜像用 DaemonSet 预拉或在节点预热，避免扩容时几十个节点同时打 registry。
+- **业务节点不用 `imagePullPolicy: Always`**：每个容器启动都去 registry 查一次 tag，registry 抖动会直接拖慢甚至卡住启动，`Always` 只留给调试 `latest` 的场景。
+
+**安全与审计**
+
+- **按 digest 验签**：cosign 等签名工具绑定的是 digest，tag 改了签名立刻对不上——digest 既是版本锚点，也是安全锚点。
+- **annotation 写全**：`org.opencontainers.image.revision` 填 git commit、`.source` 填仓库地址，线上出问题能从 digest 反查到具体哪次提交。
+- **registry GC 只回收没人引用的 blob**：被任一 manifest 引用的层不会被删，所以清理旧版本只需删 tag，不用怕删坏共享层；反过来，删 tag 不会立刻释放磁盘，要等 GC。
+
+**关于 `docker commit`**：生产不用它产镜像——不可复现、没有构建历史、层里带着运行时的日志和缓存，体积大还无法审计。它唯一正当的用途是排障时把现场容器固化成镜像，方便事后拉起复现；定制镜像一律走 Dockerfile + CI 构建。
 
 ### OCI 是什么
 

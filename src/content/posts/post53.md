@@ -271,8 +271,6 @@ docker buildx build \
 
 ### 6.3 多架构构建
 
-只有两条路，选错了就会在"为什么构建要 20 分钟"上白烧一周：
-
 | 方式 | 怎么跑 | 代价 |
 | --- | --- | --- |
 | QEMU 模拟（binfmt） | 在 amd64 节点上直接执行 arm64 指令 | 慢 5–20 倍，Go/C++ 编译尤其惨 |
@@ -304,34 +302,7 @@ docker buildx build \
 
 需要本地跑一个跨架构镜像验证时，再装 binfmt：`docker run --privileged --rm tonistiigi/binfmt --install all`。它是**节点级**的内核注册，镜像里装没用。
 
-## 七、故障排除
-
-### 先看三个命令
-
-```bash
-docker buildx build --progress=plain .   # 看真实输出，默认的进度 UI 会吞掉细节
-buildctl debug workers                   # worker 是否就绪、用的是哪个 snapshotter
-buildctl du -v                           # 缓存占了多少盘，谁占的
-```
-
-### 常见报错对照表
-
-| 现象 | 根因 | 处理 |
-| --- | --- | --- |
-| `failed to dial gRPC: connection closed` / `deadline exceeded` | buildkitd 没起、端口不通、或 mTLS 证书不匹配 | 查 `kubectl logs`、`ss -lntp \| grep 1234`；`remote` driver 检查证书 |
-| Job 一直挂到超时 | `moby/buildkit` 镜像默认 entrypoint 会跑成常驻 daemon | `entrypoint: [""]` |
-| `operation not permitted`、`failed to mount` | rootless 前置条件不满足 | 查 `sysctl kernel.unprivileged_userns_clone`、`ls /dev/fuse`、Ubuntu 24.04 的 AppArmor userns 限制 |
-| `failed to authorize` / `401` | rootless 不继承 `docker login` | 手写 `~/.docker/config.json`，CI 里在 `before_script` 生成 |
-| `x509: certificate signed by unknown authority` | 私有 Harbor 自签 CA | `buildkitd.toml` 里配 `[registry."host"] ca=[...]`，并设 `SSL_CERT_FILE` |
-| 缓存完全不命中 | 层序错、`COPY` 了会变的文件、`mode=min`、或换了 driver | 先确认用的是 `docker-container` driver，再 `--progress=plain` 找第一个 cache miss 的指令 |
-| `no space left on device` | buildkitd state 目录撑满 | `buildctl du -v` 定位，`buildctl prune`；state 放到独立盘 |
-| `exec format error` | 多架构没注册 binfmt | `tonistiigi/binfmt --install all` |
-| `Cannot connect to the Docker daemon`（DinD/DooD） | `DOCKER_HOST`、TLS 证书没配 | `DOCKER_HOST=tcp://docker:2376` + `DOCKER_TLS_VERIFY=1` + `DOCKER_CERT_PATH` |
-| `unknown flag: mount` | frontend 版本太老 | Dockerfile 首行加 `# syntax=docker/dockerfile:1` |
-| 卡在拉基础镜像 | 没配镜像加速 | `buildkitd.toml` 里配 `[registry."docker.io"] mirrors=[...]` |
-| `--cache-to` 报不支持 | driver 是 `docker` | 换成 `--driver docker-container` |
-
-### 排错的思路
+## 排错的思路
 
 BuildKit 的报错基本分四类，按这个顺序看就不会乱：
 
