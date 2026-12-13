@@ -234,16 +234,27 @@ tag  nginx:1.27
                                                  └─> layer descriptor × N ─> layer blob（压缩 tar）
 ```
 
-- **每条边都是一个 descriptor**：`mediaType + digest + size` 三件套，digest 就是 registry 里那个 blob 的 sha256，路径形如 `/v2/<repo>/blobs/sha256:<digest>`。registry 不存"镜像"，只存一堆按内容命名的 blob，加一张 tag 映射表。
+- **每条边都是一个 descriptor**：`mediaType（告诉客户端这是什么东西（index /manifest/config /layer））+ digest + size` 三件套，digest 就是 registry 里那个 blob 的 sha256，路径形如 `/v2/<repo>/blobs/sha256:<digest>`。registry 不存"镜像"，只存一堆按内容命名的 blob，加一张 tag 映射表。
 - **tag 只是映射表的键**：`push` 同名 tag 等于改这张表的指向，所有 blob 一个都不动，所以覆盖 tag 是零成本的——这正是它危险的原因。
 - **两种 digest 不要混**：layer descriptor 里的是**压缩后** tar 的 sha256（传输与存储校验用），config 里 `rootfs.diff_ids` 是**解压后**内容的 sha256（运行时校验用），同一层这两个值必然不同。
 - **共享是天然的**：内容一字不差就是同一个 digest、同一个 blob，两个镜像共用 base 层不需要任何额外机制；反过来改一个字节，从那一层往上的 manifest digest 全部作废。
+- **多架构是怎么工作的**：`nginx:latest` 在 registry 里其实是一个 index，分别指向 amd64、arm64 等平台的 manifest。x86 节点和 M 系列 Mac 拉到的是不同的 manifest，但 tag 一样——这就是 `--platform` 参数会影响拉取结果的原因。
 
-**多架构是怎么工作的**：`nginx:latest` 在 registry 里其实是一个 index，分别指向 amd64、arm64 等平台的 manifest。x86 节点和 M 系列 Mac 拉到的是不同的 manifest，但 tag 一样——这就是 `--platform` 参数会影响拉取结果的原因。
+**一次 pull 到底发生了什么**：很多人默认 `docker pull` 相当于浏览器下载一个文件——请求一个地址，拿回一个 `nginx.tar`。实际上 registry 里没有「镜像文件」这个对象，也没有「返回整个镜像」的接口，一次 pull 是一串小请求，每次只要回一个 JSON 或者一个按 digest 命名的 tar。
+
+第一步是鉴权。对 `/v2/` 下任何接口的首次请求都会收到 401，响应头里带 `WWW-Authenticate: Bearer realm=...,service=...,scope=repository:library/nginx:pull`，客户端拿这串信息去 token 服务换一个短期 token，再把原请求重放一遍。所以 `docker login` 不是「登录一次就长期有效」，每次 pull 都会重新换一次 token。
+
+第二步解析 tag。`GET /v2/library/nginx/manifests/1.27`，Accept 头里声明自己能解析哪几种格式；如果回来的是 index，客户端按当前节点的 os/arch 挑一个，得到真正的 manifest digest。第三步按这个 digest 取 manifest，里面只有两样东西：一个 config descriptor、一个 layer descriptor 数组；再取一次 config blob，才拿到 `Env`、`Cmd` 这些。这三步传的都是几 KB 的文本，走完客户端才第一次知道镜像分了几层、每层多大。
+
+第四步才是真正的大流量。客户端先查本地 content store（containerd 是 `/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/<digest>`），同 digest 的层已经存在就整层跳过，`docker pull` 输出里那些 `Already exists` 就是命中；缺的层按 `GET /v2/library/nginx/blobs/<layer digest>` 并发下载，边下边算 sha256，对不上 descriptor 里的 digest 立刻丢弃报错；下完再按 config 里的 `rootfs.diff_ids` 校验解压后的内容，交给 snapshotter 解压成 overlay2 的层目录。`Pull complete` 一行对应一个层。
+
+所以一次 pull 的账单是：1 次换 token + 1 次 tag 解析 + 1 次 manifest + 1 次 config + N 次 layer blob，N 通常几个到几十个。registry 侧对应的只是 tag 目录下的一行 digest 链接文件，和 `blobs/sha256/` 下按摘要存放的那些对象——覆盖 tag 就改那一行链接，blob 一个不动。
+
+由此能推出一批生产里会踩的点：层数就是请求数，几百个节点同时扩容时 registry 扛的是「层数 × Pod 数」的并发 GET，不是「镜像个数」，所以构建出大量碎层的镜像对 registry 很不友好；下载是并发的，带宽和 QPS 会同时打满；失败是逐层的，已下完的层留在 content store，重试只补缺的那几层，所以第二次通常快得多；用 digest 部署时连 tag 解析这一步都省了，镜像在本地就完全不碰网络，这就是「显式 digest 时 K8s 默认 `IfNotPresent`」背后真实发生的事；
 
 ### tag、ref、digest、annotation
 
-结论先行：**镜像的可信身份锚点是 digest，不是 tag。**
+结论先行：**镜像的可信身份锚点是 digest，不是 tag**
 
 | 概念 | 例子 | 本质 | 可变性 |
 | --- | --- | --- | --- |
@@ -262,9 +273,9 @@ tag  nginx:1.27
 **构建与推送**
 
 - **tag 只当人类标签，不承担版本语义**：统一格式 `<服务>-<semver>-<git短sha>`，如 `blog-api-1.4.2-9f3c1ab`；`latest` 只做"当前稳定版"的别名，任何部署都不引用它。
-- **禁止覆盖已发布 tag**：覆盖后新节点拉新内容、老节点还是旧内容，同一个 tag 跑着两个版本，排障时看 tag 永远对不上。Harbor 打开 tag 不可变策略，从机制上堵死。
+- **禁止覆盖已发布 tag**：覆盖后新节点拉新内容、老节点还是旧内容，同一个 tag 跑着两个版本，Harbor 打开 tag 不可变策略，从机制上堵死。
 - **base 镜像固定到 digest**：`FROM alpine@sha256:...`。用 `FROM alpine:3.20` 的话，上游 tag 一动，第二天构建出来所有层的 diff_id 全变，缓存全失效、镜像无法复现。
-- **构建产物只认 digest**：push 完成后取 digest（`docker buildx imagetools inspect`）写进 GitOps 仓库或制品库，部署环节只引用它。
+- **构建产物只认 digest**：push 完成后取 digest， GitOps 仓库或制品库，部署环节只引用它。
 - **多架构一次推**：`buildx build --platform linux/amd64,linux/arm64 --push` 生成一个 index，节点按自己架构拉对应 manifest，不用人工维护两套 tag。
 
 **部署与拉取**
@@ -279,6 +290,18 @@ tag  nginx:1.27
 - **annotation 写全**：`org.opencontainers.image.revision` 填 git commit、`.source` 填仓库地址，线上出问题能从 digest 反查到具体哪次提交。
 - **registry GC 只回收没人引用的 blob**：被任一 manifest 引用的层不会被删，所以清理旧版本只需删 tag，不用怕删坏共享层；反过来，删 tag 不会立刻释放磁盘，要等 GC。
 
+### 拉取策略与安全细节
+
+**`imagePullPolicy`**：三种取值
+
+| 取值 | 行为 | 典型场景 |
+| --- | --- | --- |
+| `Always` | 每次创建/重启容器都去 registry 解析一次 tag；本地已有同 digest 的层就复用，不重复下载 | 调试 `latest`、要求内容强一致 |
+| `IfNotPresent` | 本地镜像里已有这个引用就直接用，完全不联系 registry | 不可变 tag 或 digest 部署，生产默认选择 |
+| `Never` | 只用本地镜像，绝不去 registry 拉 | 离线集群、DaemonSet 预拉、`ctr images import` 导入后的节点 |
+
+一个真实的事故模式：用 tag `v1.2.3` 部署，之后重新覆盖 push，滚动更新时部分节点因 `IfNotPresent` 命中旧缓存 → 同一个 Deployment 的不同 Pod 跑着不同代码，排查时看到的版本号还都一样，极难定位。**解法只有两条：tag 不可变 + 生产用 digest 部署。**
+
 ### OCI 是什么
 
 **OCI（Open Container Initiative）是一个标准化组织，解决容器的镜像格式和运行时不能被某一家公司的实现绑死**。
@@ -292,8 +315,6 @@ tag  nginx:1.27
 | distribution-spec | registry 的 HTTP API：`/v2/...` 的 pull / push / 发现接口 | Docker Registry、Harbor |
 
 ### 镜像与容器的关系
-
-文章前面讲了 upperdir 和持久化，但没有单独把这条关系点透，这里补上：
 
 **镜像是只读的静态模板，容器是镜像的一个运行实例，一对多（1:N）。**
 
@@ -314,79 +335,11 @@ tag  nginx:1.27
 1. snapshotter 把镜像各层解压到 `.../<layerid>/diff/`，作为 lowerdir（同节点所有容器共享）；
 2. 新建空目录作为 upperdir + workdir；
 3. `mount -t overlay` 挂到 merged；
-4. runc 在这个视图里 `pivot_root`，启动 1 号进程。
+4. runc 在这个视图里启动 1 号进程。
 
 所以「容器里改了文件」= 写 upperdir，容器删除后 upperdir 消失，镜像层原样不动。想让修改固化，才需要 `docker commit`——也正是前面说的「笨方法」：它把整个 upperdir 原封不动变成新的一层，日志、缓存、临时文件全都会进镜像。
 
 还有个易错点：**同一个镜像起的多个容器之间不共享任何可写数据**。共享的只是下层只读文件，各自的 upperdir 完全独立——这就是为什么容器内不能存业务数据，上层容器一重建，upperdir 就没了。
-
-## 生产环境怎么拉镜像
-
-### 官方源和免费加速源为什么不能用
-
-**国外官方源**（`registry-1.docker.io`、`ghcr.io`、`quay.io`）：
-- 跨境链路抖动 + 限速，pull 几百 MB 到 GB 的镜像失败率高，拉取失败直接导致 Pod 起不来；
-- Docker Hub 有速率限制（匿名 100 次 / 6 小时），几百节点的滚动更新一次就能打爆；
-- 供应链上没有内部审批、扫描、签名环节，公网上什么东西都直接进生产。
-
-**国内免费加速源**：
-- **本质是 MITM 代理**：它能看、能改返回给你的镜像。镜像里任何一个二进制被替换，就是整条生产链的后门，而且你无法审计内容是否与上游一致；
-- 无 SLA：免费服务随时停（2024-2025 年已有一大批关停），节点就卡在拉取失败上；
-- 缓存不可控：可能返回旧 tag、缓存策略不透明、镜像被静默更新；
-- 无合规能力：没有拉取审计、没有权限粒度、没有漏洞扫描结果。
-
-结论很直接：**免费加速源只适合个人本地开发临时用，生产环境不能碰**。
-
-### 生产标准方案
-
-核心原则一句话：**集群只从一个「内部可信源」拉镜像，外部镜像统一经过同步链路进来。**
-
-**方案一：自建私有 Registry / Harbor 作为唯一可信源（最主流）**
-
-- 外网镜像进入内网：Harbor 的 **Proxy Cache**（按需回源、首次拉取时缓存上游内容）或 **Replication**（定时/手动把上游仓库同步过来）；
-- 业务镜像：CI 构建后直接 `push` 到 Harbor（build → scan → sign → push 是标准流水线）；
-- 集群只配置 Harbor 地址，通过 `imagePullSecrets` 拿只读凭证；
-- Harbor 上叠安全能力：项目级 RBAC、Trivy 扫描（高危阻断）、cosign/Notation 签名、tag 不可变规则、保留策略、拉取审计。
-
-```text
-公网 registry ──(proxy cache / replication)──> 内网 Harbor ──pull──> 集群节点
-CI ────────────(build / scan / sign / push)───> 内网 Harbor
-```
-
-**方案二：节点侧 registry mirror**
-
-不改业务 YAML 里的镜像名，节点把 `docker.io` 的请求重定向到内网缓存：
-
-- Docker daemon：`/etc/docker/daemon.json` 的 `"registry-mirrors": ["https://harbor.corp.local"]`；
-- containerd 2.x：`/etc/containerd/certs.d/docker.io/hosts.toml`
-
-```toml
-server = "https://harbor.corp.local/dockerhub-proxy"
-```
-
-所有 `docker.io/<repo>` 的拉取请求都重定向到 Harbor 的 proxy-cache 项目，命中直接返回，未命中由 Harbor 回源并缓存。注意 mirror 只解决「网络路径」问题，**安全仍然要落在 mirror 背后的私有仓库上**——mirror 指向一个免费加速源，等于什么都没解决。
-
-**方案三：云厂商 registry 的 VPC 内网 endpoint**
-
-- ACK 节点配 `registry-vpc.<region>.aliyuncs.com`、ECR 配 VPC Endpoint、GCR 走 Private Google Access；
-- 流量不出 VPC、不消耗公网带宽和 NAT，速度和稳定性最好；
-- 超大集群（1000+ 节点）滚动更新时还会叠 P2P 分发（Dragonfly、Nydus、stargz）削峰，避免同时回源把 registry 打挂。
-
-**方案四：完全隔离环境（内网 / 边缘 / 军工）**
-
-用前面的 oci-archive 离线导入，或者 `ctr -n k8s.io images import` / `nerdctl load`。
-
-### 拉取策略与安全细节
-
-这几个点在事故里出现频率很高：
-
-- **`imagePullPolicy`**：`IfNotPresent`（tag 固定时）或 `Always`；更彻底的做法是 **用 digest 部署**（`image: repo@sha256:...`），从根上避免 tag 漂移。
-- **`imagePullSecrets`**：Secret 类型 `kubernetes.io/dockerconfigjson`；多租户集群用 Kyverno/OPA 自动把 secret 复制到新 namespace，避免每个团队手工维护。
-- **`AlwaysPullImages` 准入**：开启后每次创建 Pod 都强制重新鉴权拉取，防止集群内任何 Pod 直接使用别人已拉下来的私有镜像（默认关闭）。
-- **镜像 GC**：kubelet 的 `imageGCHighThresholdPercent` / `imageGCLowThresholdPercent`（默认 85/80），镜像层多、磁盘小的节点容易触发 ImageGCFailed 甚至磁盘压力驱逐。
-- **签名校验**：cosign + Kyverno `verifyImages`（或 Connaisseur）在准入阶段验证镜像签名，配合 Harbor 的签名策略实现「未签名镜像无法部署」。
-
-一个真实的事故模式：用 tag `v1.2.3` 部署，之后重新覆盖 push，滚动更新时部分节点因 `IfNotPresent` 命中旧缓存 → 同一个 Deployment 的不同 Pod 跑着不同代码，排查时看到的版本号还都一样，极难定位。**解法只有两条：tag 不可变 + 生产用 digest 部署。**
 
 ## 容器内网络
 本质：四种模式 = 容器网络命名空间与宿主机网络栈的不同组合方式。
