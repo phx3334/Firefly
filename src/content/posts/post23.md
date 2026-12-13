@@ -530,23 +530,22 @@ VXLAN、BGP 这些是**数据面的实现手段**，CNI 是**调用这些手段�
 
 Agent 的核心数据结构是两样东西：**BPF Map**（内核哈希表，存 endpoint、service、策略规则，查找 O(1)）和 **BPF 程序**（挂在网卡 tc 层 / 容器 veth 上，每个包执行）。
 
-#### Agent 与 Operator：谁干节点上的活，谁干集群级的活
+#### Agent 与 Operator
 
 这一对最容易混。先给结论：**agent 挂了，本节点新建 Pod 建不起来，但已经在跑的 Pod 网络不会断；operator 挂了完全不影响转发和策略，只影响「新东西」的创建**
 
 **cilium-agent（每节点）是唯一真正干活的人**：
 
 - **数据面**：启动时把 eBPF 程序编译加载到内核（veth / 网卡 tc 的 ingress、egress 钩子，还有 socket 层 hook），之后策略、Service、NAT 的变化都表现为改 BPF Map 内容或替换程序，而不是改 iptables 链；
-- **状态同步**：watch apiserver 的 Pod / Service / Endpoints / NetworkPolicy / Node，把期望状态翻译成 endpoint、ipcache、policy、services 这几张 Map 的内容，`cilium-dbg bpf ...` 看到的表就是它的产物；
+- **状态同步**：watch apiserver 的 Pod / Service / Endpoints / NetworkPolicy / Node，把期望状态翻译成 endpoint、ipcache、policy、services 这几张 Map 的内容
 - **CNI 后端**：kubelet 调 `/opt/cni/bin` 里的插件，插件再经本地 API 找 agent 要 IP、建 veth、注册 Endpoint，真正配网的是 agent；
-- **本节点观测**：暴露 `cilium_*` 指标、健康检查、`cilium-dbg status`，并内置 Hubble server 采集 flow。
+- **本节点观测**：暴露 `cilium_*` 指标，并内置 Hubble server 采集 flow。
 
 **Cilium Operator只做「每集群一次」的事**：
 
-- **IPAM**：cluster-pool 模式下给节点分配 PodCIDR 写进 CiliumNode CRD；ENI / Azure IPAM 模式下管理云上地址池和网卡创建回收；
+- **IPAM**：cluster-pool 模式下给节点分配 PodCIDR 写进 CiliumNode CRD；
 - **垃圾回收**：清理没人引用的 CiliumIdentity、节点删除后残留的 endpoint 与 IP 记录；
-- **CRD 与节点生命周期**：注册 / 升级 Cilium 系列 CRD，处理节点加入、删除事件；
-- **可选控制器**：Ingress Controller、Gateway API 等集群范围的控制逻辑。
+- **CRD 与节点生命周期**：注册 / 升级 Cilium 系列 CRD，处理k8s节点加入、删除事件；
 
 它挂掉的症状很典型：**现有流量、策略、Service 全正常，但新节点分不到地址、identity 回收停摆**，新 Pod 卡在 `ContainerCreating` 或 `Pending`。
 
@@ -558,16 +557,15 @@ Agent 的核心数据结构是两样东西：**BPF Map**（内核哈希表，存
 
 #### Hubble的可观测性
 
-**flow 从哪来**：Hubble 不抓包，数据是数据面 BPF 程序在转发和策略裁决时"顺手"上报的。前面组件表里的 Hubble server 内置于每个 cilium-agent，消费本节点 perf/ring buffer 里的数据面事件，再用 endpoint 补上 namespace、Pod、workload、identity 等元数据，组装成一条条 Flow；Relay 汇总所有节点的流，CLI / UI 只连 Relay 一个端点。
+**flow 从哪来**：Hubble 不抓包，数据是数据面 BPF 程序在转发和策略裁决时"顺手"上报的。前面组件表里的 Hubble server 内置于每个 cilium-agent，消费本节点 ring buffer 里的数据面事件，再用 endpoint 补上 namespace、Pod、workload、identity 等元数据，组装成一条条 Flow（网络通信事件记录）；Relay 汇总所有节点的流，CLI / UI 只连 Relay 一个端点。
 
 ```text
 BPF 程序（veth tc / socket hook）
   ▼ 观测到的事件：新建连接、策略裁决、DNS、L7 请求
-perf/ring buffer → cilium-agent：补元数据、组装 Flow
+ring buffer → cilium-agent：补元数据、组装 Flow
   ▼
 本节点 ring buffer（Hubble server）→ Hubble Relay → CLI / UI / gRPC
 ```
-
 verdict（这某条流量做出的最终处置结果）来源于eBPF程序的处理结果，能够获得处置的结果和异常的原因，`tcpdump`只能看到结果。
 #### Endpoint 与 Identity：Cilium 怎么"认"一个 Pod
 
