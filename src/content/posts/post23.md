@@ -752,6 +752,12 @@ kube-proxy 常见的有 iptables 和 ipvs 两种工作模式，负载均衡的�
 
 不管用哪种方式，最终效果一致：从 `blog-api` 的多个 Endpoint 里挑出一个 POD 的真实 IP:端口（如 `10.244.1.15:8080`），把目标地址改写掉——iptables/ipvs 是在内核网络栈里做 **DNAT（目标地址转换）**，eBPF 的 socket 层则是在连接建立前就把目标定死。DNAT 发生时会顺带写入内核的 **conntrack 连接跟踪表**，同一连接后续的包按记录改写，回包自动反向还原，不必再查一遍规则。
 
+**顺带一个常见疑惑：Pod 之间能 ping 通，ping ClusterIP 却不通**
+
+ ClusterIP 是虚拟地址，没有网卡承载：ClusterIP只是记录在iptables规则链里面，`daddr == ClusterIP`，然后跳转到对应的负载均衡链，做 DNAT 到后端 Pod。
+
+所以验证 Service 别用 `ping`，用 `nc -zv 10.96.0.20 8080` 或 `curl`。顺带把两种失败分开看：**connection refused（立刻失败）**说明 Endpoints 是空的，kube-proxy 写了 REJECT 规则，属于"没有后端"；**timeout（一直等）**才是规则、路由或安全组没通。
+
 **第 8 步：到达 POD 网络（CNI）**
 
 如果 ingress controller 和后端 Pod 不在同一节点，改写后的包会通过集群网络插件（CNI，如 Calico、Flannel、Cilium）跨节点路由到目标 POD 所在节点，再送进具体的容器。`blog-api` 容器里监听 8080 的进程收到请求。
