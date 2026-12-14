@@ -393,6 +393,8 @@ Istio 的流量治理全靠几类 CR，按"流量从哪进、到哪去"理解它
 
 Envoy 的配置层级就是 `Listener → Route → Cluster → Endpoint`，EDS 在最底下：**它只回答“这个 cluster 背后现在有哪些可用的 Pod IP:Port”**。istiod watch Kubernetes 的 Service / Endpoints / EndpointSlice，把端点变化翻译成 EDS 推给 Envoy；Envoy 拿到 Pod IP 后直接建连，所以负载均衡发生在 Pod 之间，不经过 Service ClusterIP，也不需要 kube-proxy / eBPF 在这一跳做 DNAT。后文 DestinationRule 说“Envoy 通过 EDS 直接拿到后端 Pod IP”，依据就在这里。
 
+**SDS** 前文 mTLS 用到的身份证书、网关 `credentialName` 指向的入口证书，都不是写死在容器里的文件，而是由 **SDS（Secret Discovery Service）** 动态下发的：istiod 充当 SDS server，把证书、私钥、根证书（`ROOTCA`）通过 xDS 推给各个 Envoy，容器里不落证书文件——**证书轮换时 Envoy 直接换新，不用重启 Pod**。入口网关的 `credentialName` 也是 istiod 读对应 Secret 后经 SDS 下发，所以 Secret 一更新就自动生效（见前文 Gateway 的 TLS 一节）。
+
 三个直观的推论：
 
 - **CR 是说明书，Envoy 是工人**：改 CR 只是改了说明书，工人们（所有 Envoy）拿到新版说明书才真正改变行为——所以配置下发有秒级延迟，不是改完立即生效。
@@ -439,6 +441,39 @@ spec:
         image: auto              # 占位符，安装时按 istiod 版本解析为 proxyv2 镜像
         ports: [{ containerPort: 80 }, { containerPort: 443 }]
 ```
+
+#### TLS 终止与证书
+
+前文 `PeerAuthentication` 讲的是**网格内 Envoy ↔ Envoy 的东西向 mTLS**；这里 Gateway 的 `tls` 管的是**外部客户端 → 网关卡**这一段南北向加密，网关充当 TLS 服务端，两者互不替代。
+
+`hosts` 决定"认哪些域名"，`tls` 决定"这段连接怎么加密、证书是谁"：
+
+```yaml
+servers:
+- port: { number: 443, name: https, protocol: HTTPS }
+  hosts: ["bookinfo.example.com"]
+  tls:
+    mode: SIMPLE
+    credentialName: bookinfo-cert   # Secret 名，必须和网关 Pod 同 namespace（istio-system）
+```
+
+| mode | 含义 | 用途 |
+| ---- | ---- | ---- |
+| `SIMPLE` | 网关出示服务端证书，不验客户端 | 标准 HTTPS，浏览器/外部客户端，最常用 |
+| `MUTUAL` | 双向证书，客户端也要出示证书 | 对接要求双向认证的外部系统 |
+| `PASSTHROUGH` | 不终止 TLS，按 SNI 把原始 TCP 透传后端 | 要端到端 TLS、网关不解密的场景 |
+| `AUTO_PASSTHROUGH` | 按 SNI 自动路由，不用显式配目标 | 多集群 / 网关直连 |
+| `ISTIO_MUTUAL` | 网关用 Istio 自动签发的 SVID（SPIFFE 标准里的可验证身份凭证，一般就是 X.509 证书） 做 mTLS | 网关与网格内 Envoy 之间，这个一般是定义在DR里面，因为网格内服务mTLS不需要Gateway |
+
+证书落地有三个要点：
+
+- **Secret 同 namespace**：`credentialName` 指向 `kubernetes.io/tls` 类型的 Secret，且必须放在网关 Pod 所在的 `istio-system`；如果要跨 namespace 引用不生效，必须在网关 ns 里复制一份。
+- **走 SDS，不挂文件**：istiod 通过 SDS 把证书下发给 Envoy，**证书轮换不用重启网关 Pod**；老做法手工把证书挂进容器目录、改证书要重启，已被淘汰。生产上这个 Secret 交给 **cert-manager + Let's Encrypt** 自动签发续期，不要手写 90 天过期。
+- **强制 HTTPS**：Gateway 同时开 80/443 时，HTTP 不会自动跳转，在 80 的 server 上加 `tls: { httpsRedirect: true }`，返回 301。用 DNS-01 签证书不依赖 80 端口，做跳转不影响续期。
+
+**kubernetes.io/tls**：K8s 给 TLS 证书约定好的标准 Secret 类型。它要求内部固定两个 key：（`tls.crt`：证书公钥，`tls.key`：私钥）
+
+**同一 443 挂多张证书**：多个 server 共用一个 443 端口，各自写自己的 `hosts` 和 `credentialName`，Envoy 按 **SNI** 挑证书——一张通配符证书能覆盖就共用一张，多域名/多租户就拆多个 server + 多个 Secret，不必多开端口。
 
 ### VirtualService：定义路由规则
 
