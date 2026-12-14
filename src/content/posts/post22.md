@@ -634,6 +634,17 @@ kubectl apply -f web-svc-nodeport.yaml
 kubectl get svc web
 # 输出 PORT(S) 列：80:31234/TCP  → 任意节点 IP:31234 都能访问
 ```
+#### NodePort 和 LoadBalancer 的区别
+
+把网关（Ingress / istio-ingressgateway）暴露到公网，落地时通常就这两种：
+
+| 维度 | 形态一：NodePort + 自建 CLB | 形态二：Service `LoadBalancer`（CCM 托管） |
+|---|---|---|
+| 网关 Service | `type: NodePort`，固定 `nodePort: 30443` | `type: LoadBalancer` |
+| CLB 谁建 | 自己用 Terraform/控制台建，监听 443 → 后端 | CCM 自动调云 API 建、绑、更新 |
+| CLB 后端 | 手动填每台节点 IP + 30443 | 默认 CCM 自动填节点 IP + nodePort |
+| 节点扩缩容 | 要自己把新节点补进后端、下线节点摘掉 | CCM 自动跟随 |
+
 #### 不同 Pod 基于 Service 通信
 Pod 之间直接互访是不可靠的（IP 会变），正确做法是通过 Service 名互相访问：
 ```text
