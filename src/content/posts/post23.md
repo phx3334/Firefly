@@ -812,7 +812,7 @@ clusterip并没有绑定veth这么一个虚拟网卡，内核路由表里面并�
 ### externalTrafficPolicy
 `externalTrafficPolicy` 控制外部流量进入节点后的转发策略，只有`Nodeport`和`LoadBalancer`才生效。  
 - `cluster`(默认)：CLB可以将数据包转发到任一节点，不用担心丢包，因为即便该节点没有网关pod，kube-proxy或者eBPF也会将数据包转发到有该网关pod的节点，但是源ip将不再是原先客户端的ip，而是该节点的ip。CNI eBPF 保源（Cilium 等）可以解决源ip变化，属于L4方法。
-- `local`：请求到没有网关pod的节点，直接丢包，可以保证源ip不变。
+- `local`：CLB负载均衡，如果请求到没有网关pod的节点，直接丢包，可以保证源ip不变。常见做法是采用daemonset部署网关，让每个节点都有网关pod。
 
 ### 保源ip策略
 
