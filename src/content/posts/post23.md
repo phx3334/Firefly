@@ -809,16 +809,44 @@ clusterip并没有绑定veth这么一个虚拟网卡，内核路由表里面并�
 
 响应沿原路径回去：容器 →（CNI 网络）→ 节点 → conntrack 连接跟踪按记录做反向 NAT 还原地址 → ingress controller →（经 TLS 加密）→ 浏览器。浏览器收到 `{"status":"ok"}`，渲染或处理。
 
-### externalTrafficPolicy是云上最容易踩的坑
+### externalTrafficPolicy
 `externalTrafficPolicy` 控制外部流量进入节点后的转发策略，只有`Nodeport`和`LoadBalancer`才生效。  
 - `cluster`(默认)：CLB可以将数据包转发到任一节点，不用担心丢包，因为即便该节点没有网关pod，kube-proxy或者eBPF也会将数据包转发到有该网关pod的节点，但是源ip将不再是原先客户端的ip，而是该节点的ip。CNI eBPF 保源（Cilium 等）可以解决源ip变化，属于L4方法。
 - `local`：请求到没有网关pod的节点，直接丢包，可以保证源ip不变。
 
-**最常用的应用场景**：
-- `cluster`：绝大多数无状态 Web/API、管理后台这类服务——不关心客户端真实 IP，优先要"任意节点都能接、负载均匀、加节点就能扛量"，多一跳转发和源 IP 丢失都可以接受。
-- `local`：必须拿到真实客户端 IP 的场景——审计/限流/IP 白名单、按来源地域调度；以及 L4 的 TCP/UDP 服务（游戏服、DNS、音视频），这类没有 X-Forwarded-For 可用，靠 local 保源 IP。（上述所有场景也可以采用CNI eBPF 保源）
-- `local` 的落地前提：业务/网关 Pod 要分布在多个节点（常见做法是 DaemonSet 或反亲和多副本），CLB 健康检查必须探节点的 NodePort，没 Pod 的节点要被摘掉，否则流量打到空节点直接失败；代价是流量按节点分布，热点节点可能不均。
-- 例外：L7 入口http请求头能加 X-Forwarded-For，源客户端ip也可以保存在这里，所以后端用 cluster 也能拿到客户端 IP，不必为了源 IP 强行用 local。
+### 保源ip策略
+
+#### X-Forwarded-For（XFF）
+
+- **是什么**：HTTP/HTTPS 的请求头，每经过一层七层代理就追加一个 IP，格式 `X-Forwarded-For: 客户端IP, 代理1IP, 代理2IP`，**最左边是原始客户端**。
+- **谁来加**：不是四层 CLB，而是七层代理——ingress-nginx或者IEnvoy。它们解析 HTTP 时把上一跳地址追加进 XFF，后端应用读这个头就拿到真实 IP。
+- **必须限定信任链**：XFF 客户端可以随意伪造，无条件相信它等于把 IP 白名单、限流交给攻击者。要把"只信任最后几跳"显式配出来：ingress-nginx 开 `use-forwarded-headers: true`；Envovy网关需要配 `numTrustedProxies`值为N，Envoy 从右往左取第 N 个 IP 当真实客户端。
+- **局限**：只有 HTTP/HTTPS 能用；纯 TCP连接没有 header，用不上。
+
+#### CLB Proxy Protocol
+
+- **是什么**：CLB 开启后，解析网络层的IP头后，得到客户端ip和端口，然后把它写到TCP头里面。
+- **谁来解析**：后端必须同时开启——ingress-nginx或者Evovy也需要开启 `proxy_protocol`
+- **优势**：不依赖 HTTP，任意 TCP 协议都能保源；能同时拿到源 IP 和源端口。
+- **局限**：链路上每一跳都要支持，同一后端组要么全支持要么全不支持；只携带最近一跳的信息。
+
+#### 不同保源方式解决的问题
+**Proxy Protocol / XFF 分别在传输层和应用层携带真实 IP，Local 则是在网络层就保住 IP 头的源地址**。一句话概括：前两者是"把客户端 IP 当数据带过去"，Local 是"不让源 IP 被改写"。
+
+| 方式 | 解决的问题 |
+| --- | --- |
+| **XFF / Proxy Protocol** | 应用层要知道真实客户端 IP：日志、按 IP 限流防刷、地理路由。它不改变 IP 头，四层转发可以继续用均衡的 `Cluster`；两者只是实现不同——XFF 把 IP 写进 HTTP 头，Proxy Protocol 写进 TCP 载荷 |
+| **Local** | 只能解析网络层ip头的信息：NetworkPolicy、安全组、conntrack这些读 IP 头的机制才能生效。代价是流量必须落在有 Pod 的节点，分布不均、滚动更新可能丢连接 |
+
+#### 什么时候优先选哪个
+
+| 场景 | 优先选择 | 原因 |
+| --- | --- | --- |
+| HTTP/HTTPS，链路里有 L7 代理（ingress-nginx / Istio Gateway） | **XFF** | 七层代理本来就在解析 HTTP，读 header 最自然，还能处理 CDN/多级代理链 |
+| 纯四层 TCP（MySQL、裸 gRPC、私有协议） | **Proxy Protocol** | 没有 HTTP 头，只能靠四层前置头携带源 IP |
+| 需要源端口，而不只是源 IP | **Proxy Protocol** | XFF 里只有 IP、没有端口 |
+| CLB → L7 网关 → 业务 Pod 的完整链路 | **两者配合** | CLB 用 Proxy Protocol 把真实 IP 交给网关，网关再转成 XFF 传给业务 |
+| CLB 直接四层转发到 Pod（中间无 L7 代理） | **Proxy Protocol**（或 `externalTrafficPolicy: Local`） | XFF 没人生成，用不上 |
 
 ## 跨 VPC 与混合云组网
 
