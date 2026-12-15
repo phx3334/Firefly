@@ -102,36 +102,31 @@ rules:
       paths: ["/api/pay"]                                  # 只许调支付接口
 ```
 
-### 节点内部通信都是 mTLS 吗
+### mTLS通信过程
 
-先给结论：**只要通信两端都是被注入了 Sidecar 的 Pod，那么不管它们在不在同一台机器上，中间那一段都是 mTLS 的；反过来，只要有一端没进网格，或者流量压根没经过 Envoy，就是明文。** 加密发生在"两个 Envoy 之间"，与物理位置无关——同节点不构成例外。
+一次服务间调用从"手里有证书"到"建立起加密通道"，分三步：
 
-**为什么同节点也得走两次代理。** 很多人下意识认为同节点两个 Pod 走 loopback 直连、绕过了 Sidecar，这是错的。同节点 Pod 之间依然是 veth pair + 网桥转发，出方向被 Pod 网络命名空间里的 iptables 规则重定向到本 Pod Envoy 的 **15001**，对端入方向被重定向到对端 Envoy 的 **15006**：
+**① 证书准备：每个工作负载一张 SVID。** 工作负载就是跑起来的应用实例——落到 K8s 里本质是 Pod，由 Deployment/StatefulSet/DaemonSet 这类控制器批量管理。istiod 用根 CA 给每个 Pod 签发证书，有效期默认 24 小时，通过 SDS 直接下发给该 Pod 的 Envoy——业务容器里不落证书文件。证书里的身份（SPIFFE ID）跟着 Pod 使用的 serviceaccount 走：同一 Deployment 的副本身份相同，但各自持有自己的证书。
 
-```text
-同节点 PodA → PodB（两端都注入）
+**② 双向握手：两边都验对方。** 调用方 Envoy 向对端发起 TLS 握手，双方各出示证书，各自验两件事：
 
-PodA 应用 :8080 访问 PodB:8080
-   │  出站被 iptables 拦下
-   ▼
-PodA Envoy :15001 ══mTLS 加密══► PodB Envoy :15006 ──明文──► PodB 应用 :8080
-        ▲                                  ▲
-        └──────── 同节点内的一段 veth/网桥 ────┘
-```
+- 证书链能不能追到同一套信任根（istiod 的根 CA，trust domain `cluster.local`）——追不到直接握不上手；
+- 对端证书里的 SPIFFE 身份是否可信（是否被允许访问）——结合 PeerAuthentication / AuthorizationPolicy 才严格生效。
 
-同节点省掉的只是一次物理网卡往返，**没有省掉两个代理，也没有省掉 TLS 握手**。所以它不会让 mTLS 失效，也不会让延迟变成"本地调用"——同节点依然比 Pod 内进程间调用多出两跳代理，只是延迟差通常在亚毫秒级（长连接下 TLS 会话复用，开销可忽略）。
+两边都验证通过才建立加密通道。普通 TLS 只有客户端验服务端，mTLS 是双方互验，所以叫"双向"。
 
-**mTLS 只保护中间那一段。** 这是最容易被误解的地方：加密的是 `Envoy ↔ Envoy`，**不包含两端的 `应用 ↔ 本 Pod Envoy`**——那两段走 Pod 内的 loopback，永远是明文。
+**③ 数据流：加密只发生在两个 Envoy 之间。** 业务发起的连接被出向规则劫持到本 Pod Envoy 的 **15001**，加密后发给对端 Envoy 的 **15006**，对端解密后再交给业务容器：
 
 ```text
-   明文            密文                     明文
-应用 ⇄ 本Pod Envoy ══════════ 对端 Envoy ⇄ 对端应用
-   ↑ loopback      ↑ 跨节点 / 同节点网络          ↑ loopback
+app(明文) → PodA Envoy :15001 ══mTLS══► PodB Envoy :15006 → app(明文)
+              ↑ 出向劫持                        ↑ 入向劫持
 ```
 
-推论很硬：**拥有节点 root 权限的进程（特权 Pod、节点上的 agent、debug 容器）tcpdump 一下 lo，就能看到完整明文**。在节点上 `tcpdump -i any port 8080` 看到的 HTTP 内容依然清清楚楚。
+"劫持"不是 Envoy 干的，而是 Pod 网络命名空间里的 **iptables NAT 规则**：内核把出向连接 REDIRECT 到 `127.0.0.1:15001`、入向连接重定向到 `15006`，Envoy 只是被动接收这些被改写后的流量。规则本身由 **istio-cni**（主流默认，节点上的 DaemonSet 在 Pod 创建时配好）写入，细节见后文「安装与接入」一节。
 
-所以 mTLS 的信任边界是**主机边界**，不是"整个集群边界"。它防网络上的窃听和冒充，防不住同主机同内核的窥探——那一层要靠节点加固、禁止特权容器、Pod Security Admission 来兜。
+**加密覆盖的只是中间那一段**：应用 ↔ 本 Pod Envoy 走 loopback，始终是明文。所以 mTLS 的信任边界是主机边界——防的是网络上的窃听和冒充，防不住同主机同内核的窥探。
+
+证书到期前，istiod 通过 SDS 把新证书推给 Envoy，**轮换过程不需要重启业务 Pod**。
 
 ### 收紧 mTLS：PeerAuthentication
 
