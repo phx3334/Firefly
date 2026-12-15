@@ -203,7 +203,7 @@ ingress 就是为了解决"**外部用户如何通过域名/URL路径，访问�
 
 #### cert-manager：自动化证书的第三方控制器
 
-前面 TLS 握手用到的证书从哪来？手动流程是：`openssl` 生成私钥和 CSR → 提交给 CA（或 Let's Encrypt 网站）→ 拿到证书 → `kubectl create secret tls` 存成 Secret → ingress 的 `tls` 字段引用它。这套流程有两个必翻车的点：**证书会过期**（Let's Encrypt 只有 90 天），忘了续期业务直接 TLS 报错；**每加一个域名都要人肉走一遍**。cert-manager 就是把这件事变成"声明 + 调谐"的控制器。
+前面 TLS 握手用到的证书从哪来？手动流程是：`openssl` 生成私钥和 CSR → 提交给 CA（比如 Let's Encrypt ）→ 拿到证书 → `kubectl create secret tls` 存成 Secret → ingress 的 `tls` 字段引用它。这套流程有两个必翻车的点：**证书会过期**（Let's Encrypt 只有 90 天），忘了续期业务直接 TLS 报错；**每加一个域名都要人肉走一遍**。cert-manager 就是把这件事变成"声明 + 调谐"的控制器。
 
 **核心 CRD 声明意图**（和 ingress 一样，自己不干活，只写 yaml）：
 
@@ -217,8 +217,8 @@ spec:
 #http01是ACME 的域名验证方式，Let’s Encrypt 用.letsencrypt.org是一个根CA，可以免费签发证书，时限90天
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory
-    email: ops@a.com
-    privateKeySecretRef: { name: letsencrypt-account-key }
+    email: ops@a.com    #快过期时，Let’s Encrypt发送消息到这个邮箱体系你
+    privateKeySecretRef: { name: letsencrypt-account-key }  # 存ACME账户私钥的名字
     solvers:                            # 域名验证方式，二选一
       - http01:
           ingress: { class: nginx }     # ACME 往 /.well-known/acme-challenge/ 放凭据
@@ -285,7 +285,7 @@ kubectl describe challenge -l cert-manager.io/certificate-name=blog-cert   # Cha
 kubectl get secret blog-tls                   # 最终产物在不在
 ```
 
-Challenge 常见死因就：**HTTP-01**——安全组没有放行80端口。**DNS-01**——TXT 记录没传播完（`NXDOMAIN`，多等几十秒重试）；
+Challenge 常见死因就：**HTTP-01**——安全组没有放行80端口。**DNS-01**——TXT 记录没传播完（多等几十秒重试）；
 
 ##### 补充：
 - `tls.crt` ：内容是"域名信息（SAN）+ 公钥 + CA 的数字签名"，通常还带中间 CA 链（叶子证书拼上中间证书）。握手时服务端把它明文发给客户端——它本来就是给人验证的，泄漏无所谓；

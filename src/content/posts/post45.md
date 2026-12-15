@@ -78,6 +78,14 @@ mTLS（双向 TLS）是普通 TLS 的加强版，区别只在握手阶段：
 
 **Istio 中如何落地**：Citadel（istiod 内的证书模块，见下文）用根证书的私钥给每个 Pod 签发一张 X.509 证书，证书里绑定的身份是该 Pod 的 serviceaccount。两个 Pod 通信时，双方 Sidecar 各自出示证书验证对方身份——**身份来自 K8s 的 serviceaccount，而不是 IP**，Pod 漂移换 IP 身份不变，这正是零信任网络的基础。
 
+**SPIFFE ID 就是这套身份的格式。** Istio 证书里绑定的身份叫 SPIFFE ID，格式固定：
+
+```text
+spiffe://<trust domain>/ns/<namespace>/sa/<serviceaccount>
+```
+
+单集群 trust domain 默认 `cluster.local`；比如 `prod` 命名空间里用 `sa/payment` 跑的服务，身份就是 `spiffe://cluster.local/ns/prod/sa/payment`。它绑的是 **serviceaccount**，不是 IP 或 Pod 名——Pod 重建、换节点，IP 变了身份不变，授权规则不用跟着改。Istio 授权规则里习惯省略 `spiffe://` 前缀（下面 `principals` 示例就是省略后的写法）。
+
 **应用场景**：
 
 1. **服务间加密**：内网明文通信的时代结束了——一台 Pod 被入侵后抓包即可看到所有敏感数据，mTLS 让链路上全是密文。
@@ -155,6 +163,47 @@ spec:
 4. **策略各管一层**：PeerAuthentication 管"**怎么连**"（必须 mTLS），"**谁可以连**"由 AuthorizationPolicy 管（见前文 `principals` 示例）——两者配合才是完整的服务间零信任。
 
 一句话：**auto mTLS 让"有网格就加密"，STRICT 让"不加密就别进来"**——前者是默认收益，后者才是安全基线。
+
+### 授权：AuthorizationPolicy
+
+PeerAuthentication 只解决"连接必须加密"，加密之后**谁能调谁**由 AuthorizationPolicy（AP）管。前文 mTLS 那节出现的 `principals` 片段就是它的 rules，这里补全整份资源。AP 在 **Envoy 里执行**，身份取自 mTLS 证书里的 SPIFFE ID，所以只对**注入 sidecar 的 Pod** 生效（网关本身就是 Envoy，同样适用）。
+
+骨架就三块：`selector`（对哪些 Pod 生效，不写 = 整个 namespace）、`action`（放行还是拒绝）、`rules`（从哪来、到哪去、什么条件）：
+
+```yaml
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-checkout
+  namespace: prod
+spec:
+  selector:
+    matchLabels: { app: payment }     # 只作用于 payment 的 Pod
+  action: ALLOW
+  rules:
+  - from:
+    - source:
+        principals: ["cluster.local/ns/prod/sa/checkout"]   # 只认 checkout 的 SPIFFE 身份
+    to:
+    - operation:
+        methods: ["POST"]
+        paths: ["/api/pay"]
+```
+
+| action | 含义 |
+| --- | --- |
+| `ALLOW` | 白名单，多条规则之间是**并集**（命中任一即放行） |
+| `DENY` | 黑名单，**优先级高于 ALLOW**（先判 DENY，命中直接拒） |
+| `AUDIT` | 只记录不拦截，适合灰度验证规则 |
+| `CUSTOM` | 交给外部授权服务（ext_authz）判断 |
+
+三个容易踩的点：
+
+- **不写 AP = 全部放行**。Istio 默认没有任何授权；要做到"默认拒绝、按需放行"，先写一条 `action: ALLOW` + 空 `rules` 的全拒策略，再加具体放行——默认拒绝和放行都靠 ALLOW 的并集表达，不要用 DENY 去拼。
+- **按服务区分调用方，得先拆 serviceaccount**。所有业务 Pod 共用一个 SA 时 principal 全一样，AP 只能做到命名空间/SA 粒度，拆不出 user/video 这种服务级身份。
+- **它管不了没有 sidecar 的东西**。留在网格外的中间件（MySQL/Redis），连接它靠 Cilium NetworkPolicy 这类 L3/L4 手段，AP 看不到。
+
+一句话：**PeerAuthentication 规定"不加密别进来"，AuthorizationPolicy 规定"加密了也得看你是谁"**——前者是身份的前提，后者才是真正的授权。
 
 ### 服务网格可以解决哪些问题
 
@@ -469,7 +518,7 @@ servers:
 
 - **Secret 同 namespace**：`credentialName` 指向 `kubernetes.io/tls` 类型的 Secret，且必须放在网关 Pod 所在的 `istio-system`；如果要跨 namespace 引用不生效，必须在网关 ns 里复制一份。
 - **走 SDS，不挂文件**：istiod 通过 SDS 把证书下发给 Envoy，**证书轮换不用重启网关 Pod**；老做法手工把证书挂进容器目录、改证书要重启，已被淘汰。生产上这个 Secret 交给 **cert-manager + Let's Encrypt** 自动签发续期，不要手写 90 天过期。
-- **强制 HTTPS**：Gateway 同时开 80/443 时，HTTP 不会自动跳转，在 80 的 server 上加 `tls: { httpsRedirect: true }`，返回 301。用 DNS-01 签证书不依赖 80 端口，做跳转不影响续期。
+- **强制 HTTPS**：Gateway 同时开 80/443 时，HTTP 不会自动跳转到https，在 80 的 server 上加 `tls: { httpsRedirect: true }`，返回 301,重定向到https://用 DNS-01 签证书不依赖 80 端口，做跳转不影响续期。
 
 **kubernetes.io/tls**：K8s 给 TLS 证书约定好的标准 Secret 类型。它要求内部固定两个 key：（`tls.crt`：证书公钥，`tls.key`：私钥）
 
