@@ -11,6 +11,7 @@ lang: '中文'
 
 
 # micro-bl 业务代码
+---
 
 ## 1. 业务代码全貌
 
@@ -47,7 +48,28 @@ istio-ingressgateway
 
 依赖端口：MySQL 3306、Redis 6379/26379、Kafka 9092、MinIO 9000（TLS）、otel-collector 4317。gRPC 只走集群内 Service DNS，不经 ingress；Service/containerPort 名必须以 `grpc-` 开头，否则 Istio 按 HTTP/1.1 识别，gRPC 会被重置。
 
-### 1.2 目录与分层
+### 1.2 前缀路由匹配：看的是请求路径，不是地址栏
+
+浏览器地址栏和网关看到的路由不是一回事。地址栏是前端路由，网关只看 HTTP 请求行里的 Host、方法和路径。
+
+以视频上传为例：
+
+- 用户在页面点“上传”，地址栏可能还是 `/upload` 或 `/video/42`，这是 Vue Router 管的；页面不会因为地址栏是 `/video/42` 就自动发一个 `/video/42` 的业务 API 请求。
+- 前端 `request.ts` 的 `baseURL: '/api/v1'`，`video.ts` 调 `/video/upload`，拼起来才是真正的请求路径 `/api/v1/video/upload`。
+- 后端 `video` 路由组注册 `POST upload`，完整路径同样是 `/api/v1/video/upload`。
+- Gateway 的 VirtualService 按 `uri.prefix: /api/v1/video/upload` 匹配，命中后转给 `video:8082`。
+
+所以“这次请求的路由是什么”不是从地址栏猜的，而是浏览器根据 `fetch`/XHR 的 URL 生成请求行，网关按请求行里的 path 匹配。地址栏里的 `#hash` 根本不会发给服务端，query 参数也不会参与 prefix 匹配。
+
+几个容易混的点：
+
+- 地址栏 `/video/42` 是前端页面路由；真正的 API 可能是 `/api/v1/video/detail?video_id=42`，两者可以完全不同。首次直接打开 `https://temporary-demo.xyz/video/42` 时，浏览器确实会请求 `/video/42` 拿 HTML，但那是 web 静态路由（VS 的 `/` 兜底到 web），不是业务 API；页面加载后的 API 又是另一批请求。
+- VS 的 prefix 是“代码契约”，前端 baseURL、后端 router group、VS 三处必须一致；改一处漏一处就会 404。
+- 顺序敏感：`/api/v1/video/upload` 必须排在 `/api/v1/video` 前面，`/` 必须最后；Istio 第一条命中即停止。
+- Host 也要匹配：Gateway/VS 先看 Host/SNI，再看 path；`media.temporary-demo.xyz` 和 `temporary-demo.xyz` 可以走不同 VS。
+- 浏览器地址栏里看到的是 `https://temporary-demo.xyz/video/42`，但视频播放请求是页面里 `<video src="https://media.temporary-demo.xyz/...">` 发出去的，那个 URL 不在地址栏里。
+
+### 1.3 目录与分层
 
 ```text
 server/
@@ -76,7 +98,7 @@ server/
 
 每个服务只写自己的库，跨域读走 gRPC，跨域计数走 Kafka。这条边界同时是故障域边界。
 
-### 1.3 进程入口：cmd 装配，appboot 管生命周期
+### 1.4 进程入口：cmd 装配，appboot 管生命周期
 
 `cmd/*/main.go` 不写启动/停机逻辑，只把“这个服务需要什么”交给 `appboot.Run`。以 user-svc 为例：
 
@@ -290,7 +312,7 @@ counters 的 `APP_RUN_CRON=true`，每个 counters Pod 都会注册 cron，但 Z
 - `/health`：零 IO，只看进程活着；不查依赖，避免依赖抖动触发全体重启。worker 额外要求 15 秒心跳在 90 秒内推进，防止消费卡死但进程仍在。
 - `/ready`：HTTP 服务查 MySQL + Redis（2s 超时）；worker 只查 MySQL。Kafka 消费是否推进不放进探针，交给 lag 告警。
 - **Readiness 与降级语义冲突**：Redis 在代码里是可降级依赖（缓存回源、点赞降级），但 `/ready` 把它当硬依赖；Redis 故障超过 probe 阈值会把三个 HTTP 服务的 Pod 同时摘掉，降级路径根本收不到流量。
-- 停机顺序见 1.3；SRE 关注的是预算：最坏 30s+10s+5s 可能超过默认 terminationGrace 30s，且没有 preStop/传播等待，滚动更新可能有短暂 503。
+- 停机顺序见 1.4；SRE 关注的是预算：最坏 30s+10s+5s 可能超过默认 terminationGrace 30s，且没有 preStop/传播等待，滚动更新可能有短暂 503。
 - 被 SIGKILL/OOMKill 时，计数 pending 和 `PublishBuffer` 都不会 flush，这部分数据会丢。
 ---
 
@@ -404,7 +426,7 @@ Loki/Tempo/Prometheus 的关联只依赖几个稳定标识：
 
 ### 5.1 中间件
 
-完整的挂载顺序与原因见 1.3；这里只展开双 Token 和响应约定。
+完整的挂载顺序与原因见 1.4；这里只展开双 Token 和响应约定。
 
 ### 5.2 双 Token
 
@@ -615,7 +637,7 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 | 缺陷 | 影响 | 解决措施 |
 |---|---|---|
 | Prometheus只抓取`/minio/v2/metrics/cluster`,业务代码里面没有span | 看不到慢到底是 MinIO 本身慢，还是 Pod 到 MinIO 的网络慢，还是 SDK / 业务代码慢 | 在 `storagex` 外包一层 OTel span：`storage.system=minio`、`operation`、`bucket`、`object_size`、`http.status_code`、`error.type`；key 只记前缀避免高基数；再加 `minio_client_request_duration_seconds`、`minio_client_errors_total`指标 |
-| 同一地址同时给 Pod 和浏览器 | 目前无论是浏览器客户端请求还是集群内部pod请求，都是走EIP:30900,对于集群内部请求来说，走EIP明显网络传输路程更长。 | 进行拆分，进群内部的请求访问CoreDNS里面的域名，浏览器等外部客户端走EIP |
+| 同一地址同时给 Pod 和浏览器 | 目前无论是浏览器客户端请求还是集群内部pod请求，都是走EIP:30900,对于集群内部请求来说，走EIP明显网络传输路程更长。 | 进行拆分：集群内部走 CoreDNS 域名 `minio.middleware:9000`；浏览器走 `media.temporary-demo.xyz` → Istio Gateway → MinIO `9000`（见下一条），不再走 EIP:30900 |
 | 上传经应用 Pod 转发 | 大文件占 video Pod 的 CPU/内存/带宽/临时磁盘；上传连接最长 1800s；扩容上传要扩整个应用；节点可能被临时文件打满 | 优先浏览器预签名直传 MinIO；应用只签发 URL、记录元数据；必须经应用时加 `MaxBytesReader`、大小限制、`ephemeral-storage`/`emptyDir.sizeLimit`，并考虑独立上传服务 |
 | 浏览器不认集群内部自建根CA签的证书 | 媒体静默失败：封面/头像裂图，播放器黑屏或一直转圈，上传成功但预览打不开；控制台`ERR_CERT_AUTHORITY_INVALID` ，不是 403； | `media.temporary-demo.xyz` 的 A 记录改成公网 CLB 的 IP`121.196.103.148`，和主站`temporary-demo.xyz` 一样，`*.temporary-demo.xyz` 的 Let's Encrypt 通配证书已经在 Istio Gateway 上，无需再配置。给`media.temporary-demo.xyz` 单独建一个 VirtualService，`/` 路由到`minio.middleware.svc.cluster.local:9000`|
 ---
@@ -634,6 +656,14 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 6. MinIO 用 Host `media.temporary-demo.xyz` 和 query 里的签名验 SigV4。Host 必须和签名时一致，所以 Gateway 不能改写 Host，应用也不能用 `120.55.117.70:30900` 签。验签通过后从 PVC 读对象返回 `200`；播放器拖进度时带 `Range`，返回 `206`。
 
 如果公开视频/封面/头像改成 `publicRead: true`，第 3 步不再签名，第 6 步不再验签，`play_url` 直接是 `https://media.temporary-demo.xyz/micro-bl/video/42.mp4`；链路和证书完全一样，只是少了 query 和过期时间。
+
+**播放协议建议：MP4 换 HLS/DASH**
+
+当前播放器是 ArtPlayer + 单个 MP4 URL（`play_url`），浏览器原生 `<video>` 可能对 MinIO 发一个持续到文件结束的 `Range` 响应：视频 1 小时，这条连接就可能持续 1 小时，而不是“加载几秒就结束”。网关的 `VirtualService` 超时（媒体路由现在是 1800s）、CLB 连接空闲超时、MinIO 读超时、客户端网络抖动，任何一层断开，播放都会中断；而且浏览器是否分片请求并不由页面控制，所以只能把 1800s 当作保守上限，这属于协议形态带来的限制，不是 MinIO 慢。
+
+建议把播放协议换成 HLS 或 DASH：转码时输出 `m3u8`/`mpd` 清单和固定时长（比如 6～10 秒）的切片，播放器用 hls.js/dash.js 按 segment 拉取（ArtPlayer 可以通过 `customType` 接 HLS）。这样每个 HTTP 请求只对应一个短切片，超时按切片算，不再按视频总长算；视频有 1 小时也不会要求一条连接活 1 小时，还能顺带拿到自适应码率、快速起播和 CDN 缓存。
+
+代价是转码产物从“一个 MP4”变成“清单 + 多个切片”，存储和清理逻辑要跟着改，播放器也要换；原来的 MP4 可以保留为源文件或下载格式。上传和转码自己的 1800s 仍然存在，但播放链路不再受单请求时长限制。短期不换协议的话，保持短视频 + 1800s 是合理折中；要支持长视频，HLS/DASH 是更稳的方案。
 
 ## 7. SRE 视角的故障场景
 

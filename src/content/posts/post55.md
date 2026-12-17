@@ -12,7 +12,7 @@ lang: '中文'
 
 # project-infra
 
-## CIDR：`0.0.0.0/0`不是生产配置
+## 1. CIDR：`0.0.0.0/0`不是生产配置
 
 当前 `terraform.tfvars`：
 
@@ -42,9 +42,9 @@ resource "alicloud_security_group_rule" "ssh" {
 
 ---
 
-## EIP、内网 CLB、公网 CLB 的实际用法
+## 2. EIP、内网 CLB、公网 CLB 的实际用法
 
-### 三条典型路径
+### 2.1 三条典型路径
 
 **kubectl / SSH：**
 生产级操作： 
@@ -72,7 +72,7 @@ Pod    → NAT Gateway（固定 EIP）→ Internet
 ```
 第二行是生产出网：统一走 **NAT Gateway + 固定 EIP**，节点不绑公网 IP；至于为什么不绑定节点自身的公网ip是因为，机器下线，再起一个机器的时候公网ip会变，并且可能多个pod分布在不同节点，出口ip就有很多，接入外部服务时，白名单配置麻烦。所以固定EIP轻松很多，但也需要考虑SNAT单点问题。
 
-### 管理组件 UI 不适合用 NodePort
+### 2.3 管理组件 UI 不适合用 NodePort
 
 当前把 Harbor、ArgoCD、Grafana、Chaos Dashboard、Hubble UI、Tekton、MinIO 都挂到了 NodePort 上，排障方便，但生产不合适。
 
@@ -90,7 +90,7 @@ Pod    → NAT Gateway（固定 EIP）→ Internet
 
 一句话：**NodePort 适合实验排障，不适合做管理入口。生产应该“一个受信任的 443 入口 + SSO/RBAC + 内网/VPN 访问”，而不是把每个 UI 都开一个公网端口。**
 
-## Terraform state：本地文件必须换成远端存储 + 锁
+## 4. Terraform state：本地文件必须换成远端存储 + 锁
 
 `versions.tf` 里目前是本地 state：
 
@@ -124,7 +124,7 @@ terraform {
 
 ---
 
-## RAM 策略
+## 5. RAM 策略
 先把四个概念分清：
 
 | 概念 | 是什么 | 凭证 | 典型用途 |
@@ -162,12 +162,11 @@ RAM 角色由两部分组成：
 - 角色拆开：Terraform 执行角色、CSI 角色、CI 角色、节点角色，不要一个角色打天下。
 
 回到本项目：`ram.tf` 里的 CSI 角色就是“ECS 实例角色”。Terraform 负责创建它并绑到 worker；真正调 ECS API 的是 CSI 通过 STS 扮演它，不是 `terraform apply` 的身份。
-
 ---
 
-## 如何进行模块化
+## 6. 如何进行模块化
 
-### 当前结构
+### 6.1 当前结构
 
 ```text
 terraform/
@@ -183,14 +182,14 @@ terraform/
 └── outputs.tf     # 输出
 ```
 
-### 什么时候才值得拆模块
+### 6.2 什么时候才值得拆模块
 
 - 出现 dev/staging/prod 多套环境，或者多个集群复用同一套网络/入口模式。
 - 网络、计算、入口由不同团队维护，需要独立 state 和权限边界。
 - 这套 Terraform 要被其他项目复用。
 - 资源数量涨到几百个，plan 明显变慢，单文件超过几千行。
 
-### 如果以后要拆，怎么拆
+### 6.3 如果以后要拆，怎么拆
 
 按“网络 → 计算 → 入口 → 权限”的边界：
 
@@ -215,7 +214,7 @@ module "network" {
 #......
 ```
 
-## 集群资源安装策略
+## 7. 集群资源安装策略
 
 **控制机先集中准备，Ansible 再分发；apply 阶段尽量不依赖公网。**
 
@@ -234,9 +233,9 @@ seed worker 起 HTTP :8899
 ```
 本质就是：**把公网依赖前移到控制机，镜像单点上传、VPC 内扩散，节点不各自去 GitHub/ghcr.io 拉。**
 
-## 从 terraform apply 到全部组件就绪
+## 8. 从 terraform apply 到全部组件就绪
 
-### 整体顺序
+### 8.1 整体顺序
 
 1. `terraform apply`：创建 VPC、vSwitch、安全组、ECS、EIP、内网/公网 CLB、RAM 角色，并渲染 `ansible/inventory/hosts.ini`。
 2. `00-preflight.yml`：检查 inventory 分组、`apiserver_endpoint` 是否存在。
@@ -266,7 +265,7 @@ seed worker 起 HTTP :8899
 
 前置 Secret 必须提前创建：`micro-bl-credentials`、`mysql-credentials`、`redis-credentials`、`minio-credentials`、`harbor-credentials`、`harbor-pull`、`grafana-admin`、`tempo-s3`。缺一个，对应组件就会停在 `CreateContainerConfigError` / `ImagePullBackOff`。
 
-### Pod 内部顺序
+### 8.2 Pod 内部顺序
 
 按依赖排，不是严格的启动先后：
 
@@ -413,45 +412,247 @@ Hubble 开了 relay 和 UI，但是指标没有接进 Prometheus，所以能人�
 
 ---
 
-# Istio
+## Istio
 
-## 入口链路和资源分工
+### 1. 入口链路和资源分工
 
 外网请求进来是四层转发加七层终止：浏览器或 Cloudflare → 公网 CLB `443/TCP` → 节点 `30443`（NodePort）→ Cilium → `istio-ingress` Pod → Gateway 监听器 → VirtualService 路由 → Service/Pod。公网 CLB 只做 TCP 透传，不解 TLS、不看 Host，TLS 在 Istio Gateway 终止。
 
-`istio-ingress` 不是 CRD，是 Helm release 的名字（Deployment + NodePort Service）；`Gateway` 是配置这份 Envoy 的 CR，通过 label `istio: ingressgateway` 选中它。资源分工如下：
+`istio-ingress` 不是 CRD，是 Helm release 的名字（Deployment + Service）；`Gateway` 是配置这份 Envoy 的 CR，通过 label `istio: ingressgateway` 选中它。资源分工如下：
 
-| 资源 | 管什么 | 本项目 |
-|---|---|---|
-| `istio-ingress`（Deployment/Service） | Envoy 数据面；NodePort 30080/30443 | Helm release，istio-system |
-| `Gateway` | 监听端口、Host、TLS 终止和证书 | `micro-bl-gateway`，istio-system；HTTP 80 + HTTPS 443 |
-| `VirtualService` | 路由匹配、超时、重试、重定向 | `micro-bl`，micro-bl；GET 重试、上传 1800s |
-| `DestinationRule` | 连接池、熔断、负载均衡、TLS 发起 | user/video/interaction/web 四份 |
-| `EnvoyFilter` | 直接补 Envoy 配置 | 网关本地限流 200/s per Pod |
-| `PeerAuthentication` | 网格 mTLS 模式 | mesh 级 STRICT |
-| `AuthorizationPolicy` | L4/L7 授权（Istio RBAC） | 目前未启用 |
+| 资源 | 管什么 |
+|---|---|
+| `istio-ingress`（Deployment/Service） | Envoy 数据面；Service 暴露 NodePort 30080/30443 |
+| `Gateway` | 监听端口、Host、TLS 终止和证书 |
+| `VirtualService` | 路由匹配、超时、重试、重定向 |
+| `DestinationRule` | 连接池、熔断、负载均衡、TLS 发起 |
+| `EnvoyFilter` | 直接补 Envoy 配置 |
+| `PeerAuthentication` | 网格 mTLS 模式 |
+| `AuthorizationPolicy` | L4/L7 授权（Istio RBAC） |
 
-### 网关转发走 EDS 吗
-
-走。对 Kubernetes Service，istiod 监听 Service 和 EndpointSlice，把 endpoint 列表通过 EDS 推给 Envoy；Envoy 直接连 Pod IP，不先连 Service ClusterIP，所以按 endpoint 做负载均衡、重试、熔断和 mTLS 都在 Envoy 这一层生效。验证用 `istioctl proxy-config endpoints <gateway-pod> -n istio-system`，能看到每个 cluster 的 Pod IP。
-
-例外是“没有 Kubernetes endpoint 的目标”：集群外域名、ExternalName、没有 selector 的 Service，EDS 给不出 endpoint，要靠 `ServiceEntry` 注册，或者走 Passthrough/ORIGINAL_DST。网关到业务 Service 是 EDS；网关到网格外的 MinIO 仍然是 Kubernetes Service（有 endpoint），EDS 能给出 Pod IP，但 TLS 要另外用 DestinationRule 发起。
-
-Cilium 不会因为 EDS 就被绕过：Envoy 发的还是 Pod IP 的包，Cilium 照样做 L3/L4 转发和 NetworkPolicy。
-
-## Gateway / VirtualService / DestinationRule 的现有策略
+### 2. Gateway / VirtualService / DestinationRule 的现有策略
 
 Gateway 管入口，VirtualService 管路由，DestinationRule 管出口行为，三者别混。
 
-- **Gateway**：`micro-bl-gateway` 在 istio-system，HTTP 80 和 HTTPS 443 两个 server；443 用 `SIMPLE` + `credentialName: temporary-demo-tls`，Host 是 `temporary-demo.xyz` 和 `*.temporary-demo.xyz`。Gateway 在 istio-system、VS 在 micro-bl，VS 的 `gateways` 必须写 `istio-system/micro-bl-gateway`，裸名会找不到。
-- **VirtualService**：`hosts` 必须和 Gateway 的 hosts 对得上，否则返回 404 NR；`/` 前缀必须放最后，否则 `/api/v1/user` 会被它抢走。超时默认 30s，上传单独 1800s；重试只加在 GET，`attempts: 2`、`perTryTimeout: 5s`，POST/上传/点赞不重试——非幂等，重试会造重复数据。`perTryTimeout × (attempts+1)` 要小于外层 `timeout`，否则重试没机会发生。
+- **Gateway**：`micro-bl-gateway` 在 istio-system，HTTP 80 和 HTTPS 443 两个 server；443 用 `SIMPLE` + `credentialName: temporary-demo-tls`，Host 是 `temporary-demo.xyz` 和 `*.temporary-demo.xyz`。Gateway 在命名空间istio-system、VS在命名空间 micro-bl(只所以放在业务命名空间，因为路由匹配，超时，重试这些属于业务侧策略)，VS 的 `gateways` 必须写 `istio-system/micro-bl-gateway`，短名会找不到。
+- **VirtualService**：`hosts` 必须和 Gateway 的 hosts 对得上，否则返回 404 Not Found；`/` 路由匹配必须放最后，否则流量全走`/`,`/api/v1/user`这些匹配全部失效。超时默认 30s，上传单独 1800s；重试只加在 GET，`attempts: 2`、`perTryTimeout: 5s`，POST/上传/点赞不重试——非幂等。`perTryTimeout × (attempts+1)` 要小于外层 `timeout`，否则重试没机会发生。
 - **DestinationRule**：四份 DR 都配了 `connectionPool` 和 `outlierDetection`。连续 5 次 5xx 摘除实例 30s，最多摘 50%；HTTP 连接池按服务调 `maxConnections`、`http1MaxPendingRequests`、`http2MaxRequests`。Envoy 只看 HTTP 状态码，项目业务失败返回 200+业务码，所以熔断和重试只对系统错误（5xx）生效，这是设计对齐，不是漏配。
-- **限流**：EnvoyFilter 在网关的 HTTP connection manager 上挂 `local_ratelimit`，200 token/s per Pod；总限额等于网关副本数乘 200。扩容网关会等比放大总限额，这是已知偏差；要全局限流得另上 ratelimit 服务加 Redis。
-- **灰度**：VS 支持 `route.weight`，但业务 Pod 还没有 `version` 标签，现在配了也只会在同版本间分，所以没启用。
+- **灰度**：业务 Pod 只有一个`version`，所以没有使用。
 
-## 外部服务访问
+### 3. 限流策略局限及改进
+**现状**
 
-南北向：外部客户端 → 公网 CLB `443/TCP` → 节点 `30443` → Cilium → `istio-ingress` → Gateway → VS → Service。CLB 只做 TCP，不解 TLS、不看 Host；证书、SNI、Host 路由都在 Gateway/VS。媒体链路按 6.4 的方案走同一个 Gateway：`media.temporary-demo.xyz` 由单独的 VirtualService 转发到 `minio.middleware:9000`，Gateway 到 MinIO 这一段用 DestinationRule 发起 TLS（MinIO 在网格外，应用层单向 TLS）。
+现在只有入口网关一层：`EnvoyFilter` 在 `istio: ingressgateway` 的 HTTP connection manager 上挂 `local_ratelimit`，每个网关 Pod 令牌桶 200 token/s、桶容量 200，所有路由共用一个桶；超限返回 429，超限的请求头会被带上 `x-local-rate-limit: true`。总限额等于网关副本数乘 200。
+
+**该网关限流的局限性**
+
+- 管理网关pod的HPA会根据CPU的使用率进行扩缩容,这使得限流的大小并不确定
+- 粒度粗：读接口、写接口、上传、媒体、静态资源共用一个 200 的桶，一处的RPS大会影响其他正常的服务。
+- 不认身份：没有进行用户级别的限流。
+
+**下面是从上到下完整的限流策略**：  
+
+#### 1. CDN / WAF：先挡恶意和攻击流量
+
+**WAF 是什么**
+
+WAF（Web Application Firewall）是七层 HTTP/HTTPS 防火墙，通常以反向代理形态串在客户端和源站之间，解析请求行、Header、Body、Cookie 和参数，用签名、规则和行为分析拦截 SQL 注入、XSS、命令执行、路径穿越、恶意扫描、CC 攻击、爬虫和已知漏洞利用。
+
+安全组看 IP、端口；WAF 看 HTTP 内容；API 网关偏路由、认证和限流，WAF 偏安全防护。
+
+**怎么获得 WAF**
+
+- 云 WAF：Cloudflare、阿里云 WAF、AWS WAF + CloudFront/ALB、腾讯云 WAF。接入一般是 DNS CNAME 或把 CLB/ALB 配成源站
+- 自建：ModSecurity/OWASP CRS + Nginx/Envoy，放在 Istio Gateway 前面。规则可控，但规则维护、性能、升级都要自己扛。
+- 本项目：Cloudflare 已经在用，开它的 WAF 和安全规则最省事；或者用阿里云 WAF 以 CNAME 接在 CLB 前面。
+
+`CMAME`：可以理解为域名的别名，api.example.com CNAME xxx.waf-cloud.com。意思是访问 `api.example.com` 时，实际先跳到 WAF 提供的地址。WAF 检查通过后，需要知道请求该转发到哪里，这个地址就是**源站**。所以生产上为了避免被攻击者知道ip从而WAF被攻击绕开，搭配WAF后，一般都会这样做：   
+- 源站安全组只允许 WAF 回源 IP 段访问；
+- 关闭源站直接公网入口；
+- WAF配置域名证书和回源协议。用户通过HTTPS访问到WAF,因为WAF收到的 TLS 请求里，SNI里面是 `api.example.com`，所以 WAF 必须使用 `api.example.com` 的证书来完成 HTTPS 握手。WAF 自己的 `waf-cloud.com` 域名只是WAF厂商的接入域名，不需要HTTPS证书。
+
+**和 CDN 怎么配合**
+
+CDN 负责缓存和分发，把静态资源、图片、媒体放到边缘，减少回源带宽和延迟，如果命中CDN缓存，就不需要再->WAF->源站了。
+
+```text
+客户端 → CDN（静态命中直接返回）→ WAF（检查动态请求）→ 源站
+```
+
+静态/媒体不压源站，动态 API（需要查询数据库、鉴权、计算等） 先过 WAF，再到源站；WAF/CDN 还能将真实客户端 IP写到请求头的XFF中，但源站要配置只信任它们追加的 XFF。
+
+#### 2. 生产级网关限流
+全局限流是指通过统一的限流服务，对多个网关实例、多个业务接口或不同用户的请求进行集中管控，避免单个用户、租户或业务接口流量过大，导致后端服务过载。
+
+与本地限流不同，本地限流通常由每个 Envoy Gateway 实例独立维护计数器，而全局限流通过 Rate Limit Service 和共享存储（如 Redis）维护统一的限流状态，实现多个 Gateway 实例之间的额度共享。
+
+```
+                   Client
+                      |
+                      v
+              Istio Ingress Gateway
+              +-------------------+
+              |      Envoy        |
+              |                   |
+              | HTTP Filter Chain |
+              |  +--------------+ |
+              |  | Rate Limit   | |
+              |  | Filter       | |
+              |  +--------------+ |
+              +--------+----------+
+                       |
+                gRPC 调用 RLS
+                       |
+                       v
+              Rate Limit Service
+                       |
+                       v
+                    Redis
+                       |
+                 限流判断
+                       |
+                +------+------+
+                |             |
+             未超限          超限
+                |             |
+                v             v
+          返回 OK       返回 OVER_LIMIT
+                |             |
+                v             v
+          Envoy 转发       Envoy 返回
+          至 Backend       HTTP 429
+```
+**整个过程**：  
+1. 创建路由与限流配置
+
+运维人员在 Kubernetes 中创建 VirtualService（VS）和 EnvoyFilter（EF）等配置资源。
+- VS：定义请求的 Host、Path、路由匹配条件及后端转发目标。
+- EF：用于修改 Istio 生成的 Envoy 配置，例如在 HTTP Filter Chain 中插入 Global Rate Limit Filter，并配置 RLS 的 gRPC 地址、超时和异常处理策略。
+- 限流规则：在 RLS 的配置文件或对应的策略管理系统中定义，例如某 API 每秒 1000 次、单用户每秒 50 次、单租户每秒 500 次。
+需要注意：Istio 官方示例中，全局限流 Filter 和 Route 级限流动作也可以分别通过 EnvoyFilter 配置，不一定完全依赖 VS 提供限流规则。
+Istio+1
+
+
+2. Istiod 生成并下发 Envoy 配置
+
+Istiod 监听 Kubernetes 中的 Istio 配置资源，根据 VS、EF 等配置生成对应的 Envoy 路由、Filter Chain 以及限流相关配置。
+
+随后 Istiod 通过 xDS 协议向 Istio Ingress Gateway 中的 Envoy 下发配置，使 Envoy 获得请求路由规则、限流 Filter 配置以及 RLS 的服务连接信息。
+
+3. 客户端请求进入网关
+
+客户端携带 HTTP 请求访问业务 API，例如：
+```HTTP
+GET /api/orders HTTP/1.1
+Host: api.example.com
+Authorization: Bearer <JWT>
+```
+请求首先到达 Istio Ingress Gateway，由 Gateway 中的 Envoy 接收。
+
+Envoy 根据 Listener、Filter Chain 和 HTTP Connection Manager 配置处理请求，并进入 HTTP Filter Chain。
+
+4. Envoy 匹配请求路由及限流规则
+
+Envoy 根据 VS 生成的路由配置匹配请求的 Host、Path 等信息，确定请求对应的 Virtual Host 和 Route。
+
+随后，Envoy 根据该 Route 上配置的 Rate Limit Actions，确定需要执行的限流策略。
+
+例如：
+- /api/orders 对应订单 API 限流规则。
+- 不同用户请求根据用户 ID 生成用户级限流维度。
+- 不同租户请求根据租户 ID 生成租户级限流维度。
+5. Envoy 生成 Descriptor
+
+Envoy 根据 Route 上的限流 Action 提取请求中的相关信息，生成 Descriptor（限流描述符）。
+
+Descriptor 是一组用于标识限流对象的 Key-Value 信息，例如：
+```text
+domain: api-ratelimit
+
+descriptor:
+  - key: API
+    value: /api/orders
+
+  - key: USER
+    value: user_1001
+
+  - key: TENANT
+    value: tenant_A
+
+```
+它用于告诉 RLS：当前请求属于哪个 API、用户或租户，需要检查哪些限流规则。
+
+注意：用户 ID、租户 ID 通常需要从可信的认证结果或经过验证的请求信息中获取，不能直接信任客户端随意传入的 Header。
+
+6. Envoy 调用 RLS
+
+当请求匹配限流规则后，Envoy 中的 Global Rate Limit Filter 通过 gRPC 向独立的 Rate Limit Service 发送限流请求。
+
+请求中携带对应的限流 Domain 和 Descriptor。
+
+RLS 是一个独立的限流决策服务，负责接收 Envoy 的限流请求、匹配限流策略、维护或查询共享限流状态，并向 Envoy 返回限流决策。
+
+它本身并不是 Envoy Filter，也不是 Redis，而是连接 Envoy 限流过滤器与共享限流状态的服务组件。
+
+7. RLS 匹配限流策略并更新共享状态
+
+RLS 根据收到的 Domain 和 Descriptor，匹配预先配置的限流策略。
+
+例如：
+限流维度	限流策略
+API	/api/orders 每秒 1000 次
+用户	单用户每秒 50 次
+租户	单租户每秒 500 次
+RLS 根据限流算法，通过 Redis 等共享存储维护或更新限流计数和额度状态，并判断当前请求是否超出限额。
+
+由于多个 Envoy Gateway 实例共享同一套 RLS 和限流状态，因此不同 Gateway 实例收到的请求可以统一计算额度，而不是各自独立计数。
+
+例如两个 Gateway Pod 接收到同一个用户的请求时，RLS 可以对该用户进行统一的额度判断。
+Docs+1
+
+8. RLS 返回限流决策
+
+RLS 完成判断后，通过 gRPC 将结果返回给 Envoy。
+
+主要结果包括：
+- OK：当前请求未超限，允许继续处理。
+- OVER_LIMIT：当前请求超过限额，需要拒绝。
+Envoy 根据 RLS 返回的结果执行后续操作。
+
+9. Envoy 执行限流结果
+
+当 RLS 返回 OK 时，Envoy 继续执行后续 HTTP Filter，并根据 VS 配置将请求转发到对应的 Backend Service。
+
+当 RLS 返回 OVER_LIMIT 时，Envoy 直接终止请求处理并返回 HTTP 429 Too Many Requests，不再将该请求转发到后端业务服务。
+
+这样可以在请求进入业务服务之前进行流量控制，减少过载流量对后端资源的消耗。
+GitHub+1
+
+10. 异常处理与监控
+
+生产环境中还需要考虑 RLS 或 Redis 出现故障时的处理方式。
+
+Envoy 的 failure_mode_deny 配置用于控制调用限流服务失败时的处理行为：
+- false：限流服务调用失败时倾向于放行请求，优先保障业务可用性。
+- true：限流服务调用失败时拒绝请求，优先保障限流策略不被绕过。
+需要注意，failure_mode_deny 主要控制 Envoy 调用限流服务发生错误时的处理，并不意味着 Redis 的所有故障都能被 Envoy 直接感知或由该参数独立解决。
+
+此外，还需要通过 Prometheus、Grafana 等监控限流请求数量、429 响应比例、RLS 请求延迟、错误率和 Redis 状态，及时发现限流系统自身的性能瓶颈或故障。
+Istio+1
+
+#### 3. Kubernetes 后端：保护服务和依赖
+
+限的是 Pod 并发、连接数、DB/Redis/Kafka 连接和下游压力。做法是 HPA/KEDA 扩缩容、requests/limits、`maxReplicas` 上限、`DestinationRule.connectionPool`、熔断、应用线程池/信号量、Kafka lag 和消费并发、DB 连接池上限。
+
+本项目：HTTP 服务 HPA 2→6，worker 按 Kafka lag 扩到分区数；上传/转码是重操作，应用层要限制并发（比如每 Pod 同时处理 N 个上传），避免 CPU、内存、DB 被打满；KEDA 的 `maxReplicas` 不要超过 Kafka 分区数。
+
+#### 4. 业务代码限流：按用户和动作做配额
+
+限的是用户/租户/业务动作，比如登录尝试、发评论、点赞、上传、关注。做法是在 Gin 中间件里用 Redis 计数器/令牌桶，key 用 `ratelimit:{action}:{userID}`，Lua 脚本保证原子，TTL 按窗口设置；超过返回 429，或按项目约定返回 200+业务码。
+
+### 4. 外部服务访问
+
+南北向：外部客户端 → 公网 CLB `443/TCP` → 节点 `30443` → Cilium → `istio-ingress` → Gateway → VS → Service。CLB 只做 TCP，不解 TLS、不看 Host；证书、SNI、Host 路由都在 Gateway/VS。媒体链路走同一个 Gateway：`media.temporary-demo.xyz` 由单独的 VirtualService 转发到 `minio.middleware:9000`，Gateway 到 MinIO 这一段用 DestinationRule 发起 TLS（MinIO 在网格外，应用层单向 TLS）。
 
 东西向出站：默认 `outboundTrafficPolicy.mode: ALLOW_ANY`，sidecar 对没有注册的外部目标直接放行，不做身份校验。生产一般改 `REGISTRY_ONLY`，用 `ServiceEntry` 把外部依赖显式登记，配合 DestinationRule 做 TLS 发起；要固定出口 IP 再加 Egress Gateway（本项目没有用，节点出网走 NAT Gateway）。`middleware` 虽然在集群内，但没注入 sidecar，sidecar 到它的流量是明文转发，加密靠应用层单向 TLS，授权靠 Cilium NetworkPolicy，不靠 AuthorizationPolicy。
 
@@ -473,10 +674,7 @@ spec:
   resolution: DNS
 ```
 
-## 证书、TLS 模式与 SDS
-
-两套 PKI，别混：
-
+### 5. 证书
 | 用途 | 签发 | 证书 | 消费 |
 |---|---|---|---|
 | 南北向入口 | Let's Encrypt + Cloudflare DNS-01 | `*.temporary-demo.xyz`，90 天 | Secret `temporary-demo-tls`（istio-system），Gateway `credentialName`，`SIMPLE` |
@@ -484,44 +682,12 @@ spec:
 
 内部 CA 的链路是：cert-manager 先签 `istio-ca`（中间 CA），`istio-cacerts-sync` CronJob 把 `tls.crt/tls.key/ca.crt` 翻译成 `cacerts` 的 `ca-cert.pem`、`ca-key.pem`、`root-cert.pem`、`cert-chain.pem`，istiod 用中间 CA 给 sidecar 和 gateway 签 SVID；根证书只做信任锚，不进证书链。CA 变了 CronJob 会重启 istiod，工作负载不用重启。入口网关自己的服务端证书来自 `credentialName` 指向的 Secret，它作为客户端访问业务时的证书来自 istiod 签的 SVID，两个不是一回事。
 
-**TLS 模式**：
-
-| 模式 | 含义 | 本项目 |
-|---|---|---|
-| `SIMPLE` | 只出示服务端证书，不验客户端 | Gateway 443，浏览器到网关 |
-| `MUTUAL` | 双向证书，要客户端证书 | 未用；外部系统要求 mTLS 入口时才用 |
-| `PASSTHROUGH` | 不终止 TLS，按 SNI 转发 | 未用；需要端到端 TLS 到后端时用 |
-| `AUTO_PASSTHROUGH` | Istio 按 SNI 自动路由，不用显式 VIP | 未用；多集群/高级场景 |
-| `ISTIO_MUTUAL` | Istio 自动签发、轮换的 mTLS | sidecar 到 sidecar 默认；DestinationRule 可显式写 |
-
-南北向 TLS 和东西向 mTLS 是两层：前者在 Gateway 终止，后者由 `PeerAuthentication: STRICT` 在 sidecar 之间强制。`middleware` 和 `observability` 没有 sidecar，不受 PeerAuthentication 约束，走应用层 TLS。
-
-**SDS**：Envoy 的 Secret Discovery Service。istiod 是 SDS server，把证书、私钥、根证书（`ROOTCA`）通过 xDS 推给 Envoy，业务容器里不挂证书文件，轮换也不需要重启 Pod。入口网关的 `credentialName` 也是由 istiod 的 ingress SDS 读取并下发。
-
-**HTTP 跳转**：当前 Gateway 同时开了 80 和 443，没有 `httpsRedirect`，所以 `http://<EIP>:30080` 还能直接访问。生产应该只保留 443，在 Gateway 的 HTTP server 上加：
-
-```yaml
-servers:
-  - port:
-      number: 80
-      name: http
-      protocol: HTTP
-    hosts: ["*"]
-    tls:
-      httpsRedirect: true
-```
-
-返回 301 到 HTTPS。本项目证书用 DNS-01 签发，不依赖 80 端口做 HTTP-01，所以跳转不会影响续期。
+本项目Gateway采取http自动重定向到https的策略，证书用 DNS-01 签发，不依赖 80 端口做 HTTP-01，所以重定向不会影响续期。
 
 **SNI 多证书**：一个 443 端口可以挂多个 HTTPS server，每个 server 用不同的 `hosts` 和 `credentialName`，Envoy 按 SNI 选证书；现在一张 `*.temporary-demo.xyz` 通配符覆盖了主站和 media，够用。以后有第二个域名或租户，就再加一个 server 和 Secret（Secret 必须在网关所在命名空间），不需要多开端口。要端到端 TLS、网关不解密，就用 `PASSTHROUGH`。
 
-**TLS 终止和 CLB / externalTrafficPolicy**：TLS 在 Istio Gateway 终止，CLB 是四层 TCP 透传，所以 CLB 看不到 HTTP、做不了 WAF 和路径路由，健康检查也只能是 TCP 30443。网关 Service 是 NodePort，`externalTrafficPolicy` 没设，默认 `Cluster`：NodePort 可以把流量转到任意节点的网关 Pod，源 IP 可能被 SNAT 成节点 IP，网关日志里看不到真实客户端 IP。要保留客户端 IP 就设 `Local`，但要求每个节点都有网关 Pod（或 DaemonSet），并且接受 Local 模式下流量不均、滚动更新时可能丢连接；另一条路是 CLB 开 Proxy Protocol，或从 Cloudflare 的 `X-Forwarded-For` 取，但要配 `numTrustedProxies`，不能无条件信任 XFF。
-
-## Istio RBAC：AuthorizationPolicy
-
-Istio 的授权现在统一叫 `AuthorizationPolicy`；老版本的 `ServiceRole` / `ServiceRoleBinding` 已经废弃，不要再写。它在 Envoy 里执行，身份来自 mTLS 的 SPIFFE（`cluster.local/ns/<ns>/sa/<sa>`），也可以按 JWT claim、namespace、IP、方法/路径匹配；动作有 ALLOW、DENY、AUDIT、CUSTOM，ALLOW 是并集，DENY 优先。
-
-现在的状态：一条 AuthorizationPolicy 都没有，用户认证还是业务 JWT 在做；业务 Pod 全部共用 `micro-bl-app` 这个 ServiceAccount，principal 完全一样，所以即使写 AP 也区分不了 user/video/interaction，只能做到“命名空间/SA”粒度。要按服务限制调用关系，得先给每个服务拆独立 SA。
+### 6. AuthorizationPolicy
+现在的状态：一条 AuthorizationPolicy 都没有，用户认证还是业务 JWT 在做；业务 Pod 全部共用 `micro-bl-app` 这个 ServiceAccount，principal 完全一样，所以即使写 AP 也区分不了 user/video/interaction，只能做到“命名空间”粒度。要按服务限制调用关系，得先给每个服务拆独立 SA。
 
 一个最小例子：在 micro-bl 里只允许入口网关访问，其他一律拒绝。
 
@@ -566,20 +732,6 @@ spec:
         - operation:
             ports: ["9082", "8082"]
 ```
-
 没有拆 SA 之前，这条规则里的 `sa/user`、`sa/interaction` 不存在，写了也不会命中；先把 `serviceAccountName` 按服务拆开，再上规则。
 
-JWT 也能进 AP，但要先有 `RequestAuthentication` 定义 issuer 和 JWKS；本项目 JWT 已经在业务层验，再在网格层验一遍只会重复，除非把认证整体上移到 Istio。边界也要记住：AP 只作用于注入了 sidecar 的 Pod，`middleware` 没有 sidecar，谁能连 3306/6379/9092 只能靠 Cilium NetworkPolicy；L7 的路径/方法/服务身份用 AP，L3/L4 的命名空间/IP/端口用 Cilium，同一意图不要两边各写一遍。
-
-## 现状与差距
-
-| 项 | 现在 | 生产要补 |
-|---|---|---|
-| 入口授权 | 无 AuthorizationPolicy | 默认拒绝 + 按 SA/路径放行；先拆每服务 SA |
-| HTTP | 80/443 都开 | 80 强制 301 到 443，只暴露 443 |
-| 证书 | 一张通配符证书 | 多域名/多租户按 SNI 拆证书 |
-| 客户端 IP | externalTrafficPolicy 默认 Cluster | 需要时 Local/Proxy Protocol + numTrustedProxies |
-| 出站 | ALLOW_ANY | REGISTRY_ONLY + ServiceEntry |
-| 限流 | 每 Pod 200/s | 全局限流 + 用户级配额 |
-| 灰度 | 无 version 标签 | 加 version + route.weight |
-| 媒体链路 | 6.4 的 media VS/DR 待落地 | 补 media 的 VirtualService 和 DestinationRule |
+## CICD

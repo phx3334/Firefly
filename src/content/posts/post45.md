@@ -807,14 +807,15 @@ Listener
        └─ Network Filter
             └─ HTTP Connection Manager
                  └─ HTTP Filter Chain
-                      └─ Router / Cluster
+                          ├─ JWT Authentication
+                          ├─ Rate Limit Filter
+                        
 ```
 - Listener负责在某个地址和端口上接收连接。一个 Listener 可以有多条 Filter Chain，根据 SNI、目标端口、连接属性等选择。
 - Filter Chain 是一组过滤器的有序集合，用来处理一条连接。
 - Network Filter 工作在 TCP/UDP 连接层面，处理的是原始字节流。
 - HTTP Connection Manager（HCM）是一个特殊的 Network Filter，负责把 TCP 字节流解析成 HTTP 请求和响应。
 - HTTP Filter Chain 是 HCM 内部的过滤器链，每个过滤器都可以在请求转发前或响应返回前处理数据。
-- router进行路由转发到对应svc的clusterip，然后由对应的调度算法再选择一个后端pod建立连接。
 ```yaml
 apiVersion: networking.istio.io/v1alpha3
 kind: EnvoyFilter
