@@ -798,6 +798,51 @@ istioctl proxy-config route deploy/<业务Pod> -n <业务ns>                  # 
 
 一句话对照：**ingress 回答"外面的流量怎么进来"，egress 回答"里面的流量怎么出去"**——Gateway/VS 的写法、istiod 翻译下发的机制完全相同，差别只在 selector 指向哪批网关 Pod 和流量方向。
 
+### EnvoyFilter
+EnvoyFilter 本质是一个Envoy的一个配置补丁CRD,通过 Istio 的 xDS 下发给 Sidecar 或 Gateway 的 Envoy，直接修改 Envoy 的运行时配置。
+```
+Envoy大致配置层级
+Listener
+  └─ Filter Chain
+       └─ Network Filter
+            └─ HTTP Connection Manager
+                 └─ HTTP Filter Chain
+                      └─ Router / Cluster
+```
+- Listener负责在某个地址和端口上接收连接。一个 Listener 可以有多条 Filter Chain，根据 SNI、目标端口、连接属性等选择。
+- Filter Chain 是一组过滤器的有序集合，用来处理一条连接。
+- Network Filter 工作在 TCP/UDP 连接层面，处理的是原始字节流。
+- HTTP Connection Manager（HCM）是一个特殊的 Network Filter，负责把 TCP 字节流解析成 HTTP 请求和响应。
+- HTTP Filter Chain 是 HCM 内部的过滤器链，每个过滤器都可以在请求转发前或响应返回前处理数据。
+- router进行路由转发到对应svc的clusterip，然后由对应的调度算法再选择一个后端pod建立连接。
+```yaml
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: gateway-local-ratelimit
+  namespace: istio-system
+spec:
+  workloadSelector: { labels: { istio: ingressgateway } }    #只对带有 `istio: ingressgateway` 标签的入口网关 Pod 生效
+  configPatches:
+  - applyTo: HTTP_FILTER   #表示这次修改的是 HTTP Filter，也就是 HCM 内部的七层过滤器。
+    match:    
+      context: GATEWAY   #只匹配网关流量，不匹配普通 Sidecar 东西向流量。
+      listener: { filterChain: { filter: { name: envoy.filters.network.http_connection_manager } } }
+    patch:
+      operation: INSERT_BEFORE    #把下面的过滤器插入到目标 HTTP Filter 链的前面。
+      value:   
+        name: envoy.filters.http.local_ratelimit
+        typed_config: 
+          "@type": type.googleapis.com/udpa.type.v1.TypedStruct
+          type_url: type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+          value:
+            stat_prefix: http_local_rate_limiter    #限流相关指标会使用这个前缀
+            token_bucket: { max_tokens: 200, tokens_per_fill: 200, fill_interval: 1s }     #令牌桶最大拥有200个令牌，每隔一秒补充200个令牌。
+```
+**为什么envoyfilter很少用**：   
+除了做限流，EnvoyFilter 还可以做认证鉴权等很多事情。但是以下几个硬伤决定了它用的很少：     
+- **版本脆弱，升级就废**：补丁直接绑定 Envoy 内部配置结构，Istio/Envoy 升级后字段一变，轻则补丁悄悄失效，重则 xDS 下发报错、整个网关配置崩掉。
+- **没有校验，错也照收**：`kubectl apply` 不会帮你检查 patch 对不对，可能线上出故障才发现，排障成本高。
 ## 南北向入口实战：一个 ingress 挂两个 Gateway
 
 先把入口四件套的本质钉死——**谁是进程、谁是规则**：
