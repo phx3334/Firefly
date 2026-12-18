@@ -291,11 +291,24 @@ release: {{ $.Release.Name }}   # 正确：$ 从根作用域解析
 ### _helpers.tpl
 `/templates` 下以 `_` 开头的文件（如 `_helpers.tpl`）**不会被渲染成独立的 K8s 资源**，而是存放可复用的模板片段，供其他模板通过 `include` 调用。典型内容：
 ``` yaml
+{{- define "vote.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "vote.chart" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
 {{- define "vote.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
-{{- printf "%s-%s" .Release.Name (include "vote.name" .) | trunc 63 | trimSuffix "-" }}
+{{- $name := default .Chart.Name .Values.nameOverride }}
+{{- if contains $name .Release.Name }}
+{{- .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- else }}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -324,6 +337,8 @@ spec:
 ```
 要点：
 - `define` 定义片段、`include` 调用片段。`include` 返回字符串，可以接管道过滤器（如 `| trunc 63（截断字符串，取前63个） | trimSuffix "-"（丢弃字符串末尾的 "-"）| nindent 4`（缩进4空格））；`include "vote.fullname" .` 末尾的 `.` 是把当前作用域的上下文（.Values、.Release 等）传进去，漏传会导致模板内取不到变量。
+- 统一用 `include` 而不是另一个内置的 `template` 调用：`template` 直接输出、不能接管道，`include` 返回字符串所以能继续拼 `trunc`/`nindent` 等过滤器。
+- `vote.chart` 里的 `replace "+" "_"` 不是多余的：chart 版本可能带 build metadata（如 `1.0.0+build.1`），而 K8s label 的值不允许 `+`，替换掉才能正常渲染成标签。
 - 命名必须加 chart 名前缀（如 `vote.`），否则会和子 chart 的同名 define 冲突。
 - fullname 的拼接对应 K8s 命名规范（release 名、chart 名、63 字符上限、不能以连字符结尾），完整规则和生产用法统一放在下一节「命名」里讲。
 - 核心价值是**一致性**：`selectorLabels` 同时被 Service 的 `selector` 和 Pod 的 `template.labels` 引用，保证两者永远匹配（Service 选不中 Pod 的经典故障就是这两处手写改岔了）；`labels` 统一输出 `app.kubernetes.io/*` 标准标签，改一处全生效。
@@ -342,13 +357,13 @@ spec:
 
 release 名要进资源名，是有实际意义的：同一 chart 在两个命名空间各装一份，资源名不同才不会在全局（如 PV、ClusterRole 这类集群级对象）撞名——这就是 chart 作为"安装包"、release 作为"运行实例"的底层约定。
 
-**默认规则**（`helm create` 生成的 `_helpers.tpl` 里）：`fullname = .Release.Name + "-" + .Chart.Name`，再 `trunc 63` 截到 K8s 资源名的 63 字符上限、`trimSuffix "-"` 去掉结尾连字符。所以 release `vote` 装 chart `vote`，默认资源名是 `vote-vote`；很多 chart 还会判断两值相等时只留一个，实际得到 `vote`。完整拼接逻辑就是前一节 `vote.fullname` 那段。
+**默认规则**（`helm create` 生成的 `_helpers.tpl` 里）：先取 `$name = default .Chart.Name .Values.nameOverride`；若 `.Release.Name` 已包含 `$name`（release `vote` 装 chart `vote` 就是这种），直接取 release 名 `vote`；否则拼成 `Release名-Chart名`，再 `trunc 63` 截到 K8s 资源名的 63 字符上限、`trimSuffix "-"` 去掉结尾连字符。完整拼接逻辑就是前一节 `vote.fullname` 那段。
 
-**两个 override**（写在 `values.yaml` 或 `-f` 里，只影响 `fullname`，即 `metadata.name` 和对应 label）：
+**两个 override**（写在 `values.yaml` 或 `-f` 里，主要影响 `fullname` 即 `metadata.name` 及相关标签）：
 
 - `fullnameOverride`：完全接管——资源名就用这个值，不再拼 release 和 chart 名。用于**外部系统按固定名访问你的场景**（比如外部 Prometheus 按固定名抓 Service、别的团队按约定名直连）。
-- `nameOverride`：只替换拼接里的 chart 名那一段，release 名前缀保留。想把 `vote-vote` 里的 chart 段换成应用名时用它。
-- 两者都**不影响 `selectorLabels`**——Service 的 selector 和 Pod 的 labels 依然匹配，这是 override 改名而服务不断流的关键。
+- `nameOverride`：只替换拼接里的 chart 名那一段——release `vote` 装 chart `vote` 默认得到 `vote`，设 `nameOverride: app` 后变成 `vote-app`。它同时会改掉 `_helpers.tpl` 里 `app.kubernetes.io/name` 标签和 `selectorLabels` 的值。
+- 两者都**不会破坏 Service 的 selector 与 Pod 的 labels 匹配**（两边都走同一个 helper，一起变），这是 override 改名而服务不断流的关键；但 `nameOverride` 改了 selector 的值，上线后再改同样会撞 `field is immutable`。
 
 **生产一般怎么用**
 
@@ -388,7 +403,6 @@ func main () {
     }
 }
 ```
-
 
 ## kustomize
 ### 什么是kustomize

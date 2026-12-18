@@ -290,6 +290,92 @@ Git push ──Webhook──→ EventListener（收到事件）
                      自动创建 PipelineRun ──→ 流水线开跑
 ```
 
+#### triggers 与 interceptors：把三件套串成一条规则
+
+上面三件套是分开的资源，负责把它们组合起来的是 **EventListener 里的 `triggers` 列表**——每一条 `trigger` 就是一条触发规则，包含三部分：
+
+```text
+EventListener
+ └── spec.triggers[]
+      ├── interceptors   ← 先过滤/校验（不通过就不往下走）
+      ├── bindings       ← 引用 TriggerBinding，抽事件字段
+      └── template       ← 引用 TriggerTemplate，渲染并创建 PipelineRun
+```
+
+- **interceptors（拦截器）**：在 binding 之前对事件做过滤和校验。常用两类：GitHub / GitLab 拦截器负责验签（GitHub 校验 `X-Hub-Signature-256` HMAC，GitLab 校验 `X-Gitlab-Token`），防止伪造请求；CEL 拦截器用表达式过滤分支/事件类型（如 `body.ref == 'refs/heads/main'`），避免任何分支 push 都触发构建。校验失败直接返回，不会创建 PipelineRun。
+- **CEL 是什么**：Common Expression Language，Google 开源的轻量表达式语言，语法接近一行 go/python 判断，专门用来安全地求值用户表达式（K8s 的 ValidatingAdmissionPolicy、Envoy RBAC 等也用）。Tekton 内置了名为 `cel` 的 `ClusterInterceptor`，在 `filter` 参数里写表达式做条件判断，拿到 `body`（Webhook JSON）、`header`（请求头）、`extensions` 三个上下文；它是内置拦截器，不是单独部署的服务。
+- **bindings / template**：只引用资源名，不写具体参数——抽什么字段、建什么 PipelineRun 分别由 TriggerBinding 和 TriggerTemplate 定义，同一条规则换个 template 就能触发别的流水线。
+
+一份最小可用的组合示例：
+
+```yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: git-webhook
+spec:
+  serviceAccountName: tekton-triggers-sa       # 创建 PipelineRun 需要 RBAC 权限
+  triggers:
+  - name: push-to-build
+    interceptors:
+    - name: only-main                         # 只让 main 分支触发
+      ref: { name: cel }
+      params:
+      - name: filter
+        value: "body.ref == 'refs/heads/main'"
+    bindings:
+    - ref: git-push-binding
+    template:
+      ref: build-pipeline-template
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: git-push-binding
+spec:
+  params:
+  - name: repo-url
+    value: $(body.repository.clone_url)
+  - name: revision
+    value: $(body.after)
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: build-pipeline-template
+spec:
+  params:
+  - name: repo-url
+  - name: revision
+  resourcetemplates:
+  - apiVersion: tekton.dev/v1
+    kind: PipelineRun
+    metadata:
+      generateName: build-run-                # generateName：每次触发生成唯一名字
+    spec:
+      pipelineRef: { name: build-deploy-pipeline }
+      params:
+      - name: repo-url
+        value: $(tt.params.repo-url)          # tt.params 前缀引用模板参数
+```
+
+#### sink：Webhook 到底打到哪
+
+Git 仓库的 Webhook 需要一个能被访问的接收地址。EventListener 创建后，控制器会自动生成一个 Service 和对应的 Pod，对外暴露一个 HTTP 端点——**这个端点就是事件接收的 sink**，Webhook 的 Payload URL 填它：
+
+```text
+集群内地址：http://el-<name>.<namespace>.svc.cluster.local:8080
+集群外地址：通过 Ingress / LoadBalancer 暴露
+查看实际地址：kubectl get el <name> -n <ns> -o jsonpath='{.status.address.url}'
+```
+
+几个使用要点：
+
+- **Git 平台在集群外**：Webhook 从外网发起请求，集群内 DNS 名它解析不了，必须用 Ingress/LB（或内网 Git 平台可达的 NodePort）暴露。
+- **暴露了就要验签**：sink 地址公网可达，谁都能伪造 POST 触发构建——前面 `interceptors` 里的 GitHub/GitLab 校验就是干这个的，不能只靠 URL 难猜。
+- **sink 挂了就收不到事件**：EventListener 是 Pod，生产上配多副本和探针告警；它不在流水线执行路径里，但它是整条自动化的入口。
+- **sink 只负责收事件**：事件经 interceptors 校验、bindings 抽字段、template 渲染后，真正的工作还是控制器创建出来的 PipelineRun 去做。
+
 ## Tekton工作模式
 
 资源分工和编排语义都清楚了，这一节看 Tekton 最值得记住的设计哲学——**为什么它是"模板 + 参数注入"而不是"每个项目一条流水线"**。
