@@ -10,6 +10,18 @@ lang: '中文'
 ---
 
 
+---
+title: 云原生综合项目实践（下）
+published: 2026-12-21T20:11:23+08:00
+description: 主要介绍集群建设和基础设施方面的关键点
+image: './images/a55.avif'
+tags: [项目实践]
+category: '计算机技术'
+draft: false
+lang: '中文'
+---
+
+
 # project-infra
 
 ## 1. CIDR：`0.0.0.0/0`不是生产配置
@@ -259,8 +271,7 @@ seed worker 起 HTTP :8899
    - MySQL、Redis、Kafka、MinIO；MinIO 依赖 cert-manager 先创建 `minio-ca`；
    - kube-prometheus-stack → Prometheus 的 ServiceMonitor/PrometheusRule → Tempo（依赖 MinIO）→ Loki → OTel Collector → Grafana → kafka-exporter。
 8. ArgoCD 接管：
-   - `platform-infra`（sync-wave 0）同步 Istio Gateway/VirtualService 等基础设施；
-   - `apps-micro-bl`（sync-wave 2）同步业务 Helm chart；
+   - `apps-micro-bl` 同步业务 Helm chart；
    - 业务 Pod 全部 Ready 后，入口开始正常转发。
 
 前置 Secret 必须提前创建：`micro-bl-credentials`、`mysql-credentials`、`redis-credentials`、`minio-credentials`、`harbor-credentials`、`harbor-pull`、`grafana-admin`、`tempo-s3`。缺一个，对应组件就会停在 `CreateContainerConfigError` / `ImagePullBackOff`。
@@ -293,7 +304,7 @@ seed worker 起 HTTP :8899
 - 没有中间件，业务 `/ready` 失败，Pod 不会进 Ready。
 
 ---
- 
+
 ## 集群的网络策略
 
 ### 如果要写 NetworkPolicy，要写哪些
@@ -735,3 +746,635 @@ spec:
 没有拆 SA 之前，这条规则里的 `sa/user`、`sa/interaction` 不存在，写了也不会命中；先把 `serviceAccountName` 按服务拆开，再上规则。
 
 ## CICD
+
+整体链路一条线：
+
+```text
+GitHub push main
+  → GitHub Webhook（NodePort 30081）
+  → Tekton EventListener + Trigger
+  → PipelineRun：clone → 后端门禁 → 前端门禁 → 构建 5 个镜像 → 推 Harbor → update-gitops
+  → 把新镜像 tag（commit SHA）写回 Codeup 的 manifest 仓库
+  → ArgoCD 发现 Git 变更，渲染 Helm/Kustomize
+  → 同步到集群，Deployment 滚动更新，kubelet 从 Harbor 拉镜像
+```
+
+集群里没有 GitHub Actions，GitHub 只负责发一次 push 事件；测试、编译、镜像构建、回写 GitOps、部署全部在集群内闭环。
+
+### 1. Dockerfile：镜像构建值得注意的点
+
+#### server/Dockerfile
+
+server 是一个多阶段、多 target 的 Dockerfile：`builder` 阶段用 `golang:1.26` 编译，`base` 阶段用 `alpine:3.21` 准备运行时底座，最后 `user`、`video`、`interaction`、`worker` 四个 target 各自产出独立镜像。
+
+几个关键设计：
+
+- **依赖层前置，源码层后置**：先 `COPY go.mod go.sum`，再 `go mod download`，最后才 `COPY . .`。改业务代码不会让依赖层失效，依赖下载结果留在镜像层里，可以被 BuildKit 的 registry cache 导出和复用。
+- **一次编译四个二进制，四个 target 分别 COPY**：`builder` 阶段一个 `RUN` 把 `cmd/user`、`cmd/video`、`cmd/interaction`、`cmd/worker` 都编译到 `/out`，四个 target 只从 builder 拷贝自己的二进制和 `configs`。这样不用维护四份几乎一样的 Dockerfile，也不会把 Go 工具链、源码、其他服务的二进制带进最终镜像。注意这是“设计意图”；实际能不能省掉重复编译，取决于 registry cache 是否命中。
+- **为什么 `go mod download` 不用 `--mount=type=cache`**：cache mount 的内容不会随 registry cache 导出，换节点、换流水线就等于没有缓存；所以依赖必须落进镜像层，让 `mode=max` 的 registry cache 把它带走。编译阶段只给 `go-build` 挂了 cache mount，编译中间产物不落层，避免把 registry cache 撑得过大；也不能挂 `/go/pkg/mod`，否则 cache mount 会遮住上一层已经下载好的模块，导致 `go build` 重新下载依赖。
+- **编译参数**：`CGO_ENABLED=0` 产出静态二进制，适合 alpine 这种没有 glibc 的运行时；`-trimpath` 去掉构建机绝对路径，panic 堆栈不泄露本地目录；`-ldflags="-s -w"` 去掉符号表和调试信息，减小二进制体积。
+- **运行时底座共用，层数少**：`base` 阶段一个 `RUN` 串联 `apk add ca-certificates tzdata`、建组、建用户、建日志目录和 `chown`，既减少层数，也避免残留 apk 索引缓存（`--no-cache`）。
+- **非 root 运行**：镜像里创建 UID/GID 10001 的 `app` 用户，所有 target 都 `USER 10001:10001`；K8s 侧再配 `runAsNonRoot: true`，形成双重约束。容器里不保留默认 root 用户，进程被攻破也拿不到 root。
+- **每个服务镜像只带运行需要的东西**：最终镜像只有 alpine 运行时、CA 证书、时区、`configs`、一个二进制、一个 `ENTRYPOINT`；没有 Go 编译器、源码、测试文件。这是多阶段构建最直接的好处：builder 阶段的所有层都不会进入最终镜像。
+- **worker 单独装 ffmpeg**：worker 需要 ffmpeg 转码和截帧，其他服务不需要，所以只有 `worker` target 安装 ffmpeg，并且先把 apk 源从 `dl-cdn.alpinelinux.org` 换成 `mirrors.aliyun.com`。默认源在国内拉 111 个包要几小时，换源后才能在超时内完成。
+- **`EXPOSE` 只是声明**：8081/9081 这些端口只是元数据，真正暴露给 K8s 的是 Service 和容器端口；`ENTRYPOINT` 直接启动二进制，不再通过 entrypoint 脚本二次分发，容器主进程就是业务进程，能正确接收 SIGTERM。
+- **`build context` 是 `server/` 而不是仓库根**：配合 `server/.dockerignore` 排除 `.env`、`node_modules`、`*.exe`、`*.mp4`、`logs/`，构建上下文更小，也不会把本地密钥、日志、测试视频带进镜像。
+
+可以继续改进的点：基础镜像 tag 目前是浮动的（`golang:1.26`、`alpine:3.21`），生产建议按 digest 钉住，保证每次构建可复现；四个 target 在一条流水线里分别构建时，只有缓存命中才真正复用 builder 阶段，这部分在后面的流水线耗时分析里展开。
+
+#### web/Dockerfile
+
+web 也是多阶段：`node:22-alpine` 负责构建，`nginx:alpine` 负责托管静态资源。
+
+- **依赖层和源码层分开**：先 `COPY package*.json`，再 `npm ci --registry=https://registry.npmmirror.com`（安装依赖），最后 `COPY . .` 和 `npm run build`。改页面代码不会让 `npm ci` 这一层失效；`npm ci` 严格按 lockfile（记录依赖版本的文件） 安装，不会改 lock 文件，比 `npm install` 更适合 CI 和可复现构建。
+- **npm 源换国内镜像**：npmmirror 是阿里云维护的完整镜像，避免官方源在国内构建时卡住。
+- **最终镜像只留 dist 和 nginx.conf**：`COPY --from=build /app/dist` 和 `nginx.conf`，不带 node_modules、源码、Vite、TypeScript，最终镜像只有 nginx 加静态文件，层数只有基础上加两层。
+- **`.dockerignore` 排除 `node_modules`、`dist`、`.git`**：避免把本机旧的 `node_modules` 和构建产物 COPY 进构建上下文，既慢又可能污染镜像。
+
+可改进点：`nginx:alpine` 默认以 root 启动 master 进程，生产可以配非 root；基础镜像同样建议按 digest 钉住；构建只跑 `npm ci` 一次，不要让 CI 和镜像构建各跑一遍。
+
+### 2. Tekton：从 webhook 到镜像推送
+
+#### 触发链路
+
+EventListener 监听 GitHub push：
+
+```yaml
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: github-listener
+  namespace: platform-system
+spec:
+  serviceAccountName: tekton-triggers-sa
+  triggers:
+    - name: github-push
+      interceptors:
+        - ref:
+            name: github
+          params:
+            - name: secretRef
+              value:
+                secretName: github-webhook-secret
+                secretKey: secretToken
+            - name: eventTypes
+              value: ["push"]
+        - ref:
+            name: cel
+          params:
+            - name: filter
+              value: "body.ref == 'refs/heads/main'"
+      bindings:
+        - ref: github-push
+      template:
+        ref: build-app
+```
+
+链路分三段：
+
+1. **GitHub webhook**：Payload URL 填 `http://<统一入口 EIP（内网CLB上绑定的）>:30081`，Content-Type 用 `application/json`，Secret 填随机生成的 `secretToken`。这个token分别在github和集群secret里面保存，GitHub 每次发 push 事件时，用这个 Secret 对请求体计算 HMAC-SHA256，把结果放进请求头`X-Hub-Signature-256` 。集群校验github发的push请求是否合法。
+2. **Interceptor 校验**：`github` interceptor 先用 shared secret 验 `X-Hub-Signature-256`（HMAC），签名不对直接 401；然后只接 `push` 事件；CEL 再限制只放 `refs/heads/main`，功能分支的 push 不触发镜像构建。
+3. **TriggerBinding + TriggerTemplate**：Binding 把 `repo-url`、`revision`、`branch` 映射成 Pipeline 参数；Template 用这些参数生成 PipelineRun。
+
+#### PipelineRun 阶段
+
+`build-app` Pipeline 把一次构建拆成 9 个 Task，TriggerTemplate 渲染出的 PipelineRun 用 `runAfter` 把它们串成一条链：`clone → backend-ci → frontend-ci → build-user → build-video → build-interaction → build-worker → build-web → update-gitops`。几个值得注意的点：
+
+**为什么全部串行，不并行**：source workspace 使用 ReadWriteOnce（RWO） 类型的 PVC，通过 volumeClaimTemplate 动态申请 2Gi 存储卷。RWO 允许单个节点以读写方式挂载卷，但不保证多个节点能够同时挂载同一卷。
+
+当多个 TaskRun 并行执行时，其 Pod 可能被调度到不同节点，导致同一 PVC 出现跨节点挂载冲突，部分 Pod 可能长时间停留在 ContainerCreating 状态，影响流水线的稳定性。
+
+因此，当前采用串行执行策略，以牺牲一定的流水线执行效率为代价，换取不同节点调度拓扑下更稳定的卷挂载行为。为适应串行执行带来的耗时增加，同时避免 Tekton 默认 1 小时超时导致任务提前终止，在 TriggerTemplate 中将超时配置调整为 pipeline: 2h、tasks: 30m。
+
+需要注意，串行执行是当前存储配置下的稳定性保障方案，并非 Tekton 本身不支持并行。如果后续改用支持多节点并发访问的存储方案，或为并行任务提供独立 workspace PVC，则可以重新评估并行执行策略。
+
+**Pod 身份、安全上下文和两个 workspace**：PipelineRun 用 Tekton v1 的 `taskRunTemplate.serviceAccountName` 指定 TaskRun Pod 的身份，这里绑的是 `tekton-build`，它没有任何 Role 且 `automountServiceAccountToken: false`。`podTemplate` 里设置 `fsGroup: 1000` 和 `fsGroupChangePolicy: OnRootMismatch`，是因为 BuildKit 以 UID 1000 运行，`source`、`gitops`、`buildkit-state` 等卷需要组可写，否则写构建状态或仓库会报 `Permission denied`。这里的 `fsGroup` 是 Pod 级设置，作用于这个 PipelineRun 创建的所有 TaskRun Pod：Kubelet 挂载支持属组管理的卷（PVC、emptyDir、Secret 等）时，会把卷根目录的属组改成 1000 并加上组 `rwx`；`OnRootMismatch` 表示只有发现根目录属组不是 1000 时才执行这次调整，避免每次启动都递归遍历整个卷。它只改卷的属组和组权限，不改文件所有者，也不会让进程以 UID 1000 运行——进程的 UID/GID 仍由各 step 的 `runAsUser`/`runAsGroup` 决定（如 build step 是 `1000:1000`，git-clone 是 `65532:1000`）。两个 workspace 分工如下：
+
+- `source`：RWO PVC（2Gi），跨 Task 共享。clone 把业务仓库 `micro-bl` 检出到 workspace 根目录，里面是 `server/`（Go 源码）和 `web/`（前端源码、）；`backend-ci` 在 `$(workspaces.source.path)/server` 下跑 `go vet/build/test`，`frontend-ci` 在 `web/` 下跑 `npm ci/lint/build`，五个构建 Task 分别以 `server` 或 `web` 作为 BuildKit 构建上下文。2Gi 只装源码。
+- `gitops`：emptyDir，只在 `update-gitops` 的 clone、update、push 三个 step 之间共享。clone 在 workspace 根目录生成 `askpass.sh`（给clone和push操作的访问凭据，里面只引用secret带来的环境变量）和 `repo/`（浅克隆的 Codeup manifest 仓库，含 `.git` 与 `apps/micro-bl/values-prod.yaml` 等清单）；update 用 `yq -i` 改的就是 `repo/apps/micro-bl/values-prod.yaml` 里的 `images.tag`/`images.pullPolicy`；push 在 `repo/` 里以 `tekton-ci[bot]` 身份 commit 并推送。任务结束随 Pod 删除，manifest 仓库不留在持久卷里。
+
+生产版本不再需要单独的 `image` emptyDir：`build-scan-push` 的 build step 直接用 BuildKit 的 `--output type=image,name=$(params.image),push=true` 推 Harbor，没有 `image.tar` 落盘，也没有单独的 push step。
+
+```yaml
+# TriggerTemplate 渲染出的 PipelineRun（节选）
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: build-app-
+spec:
+  pipelineRef:
+    name: build-app
+  taskRunTemplate:
+    serviceAccountName: tekton-build
+    podTemplate:
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+  timeouts:
+    pipeline: "2h"
+    tasks: "30m"
+  params:
+    - name: repo-url
+      value: $(tt.params.repo-url)
+    - name: revision
+      value: $(tt.params.revision)
+    - name: tag
+      value: $(tt.params.revision)        # tag 直接用 commit SHA
+    - name: image-registry
+      value: $(tt.params.image-registry)
+    - name: infra-repo-url
+      value: $(tt.params.infra-repo-url)
+    - name: infra-branch
+      value: main
+    - name: infra-values-file
+      value: $(tt.params.infra-values-file)  # 默认 apps/micro-bl/values-prod.yaml
+  workspaces:
+    - name: source
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 2Gi
+    - name: gitops
+      emptyDir: {}
+```
+
+**镜像 tag 用 commit SHA**：TriggerBinding 把 GitHub push payload 的 `body.after` 映射为 `revision`，TriggerTemplate 又把它同时传给 `tag`，所以镜像名形如 `120.55.117.70:30003/micro-bl/micro-bl-user:<commit-sha>`。不可变 tag 让回滚精确到某次提交，也不会出现同一 tag 被覆盖后节点上旧缓存还在的问题。`image-registry`、`infra-repo-url`、`infra-values-file` 这类环境相关值集中放在 TriggerTemplate 的默认值里，不散落在 TriggerBinding。另外 TriggerBinding 里的 `repo-url` 写死成 `https://ghfast.top/https://github.com/phx3334/micro-bl.git`，因为节点直连 github.com 会在 TLS 读取阶段被中断；webhook 事件本身仍由 GitHub 直发，换代理只改这一行。
+
+**构建 Task 的缓存与 TLS**：`build-scan-push` 的 build step 使用 `moby/buildkit:v0.35.0-rootless`，`securityContext` 里的 `runAsUser: 1000`、`seccompProfile`/`appArmorProfile: Unconfined` 是 `--oci-worker-no-process-sandbox` 的硬性前提，不能省略。四个 Go 镜像共用 `cache-ref: .../buildcache-go:main`，`mode=max` 会把 `builder` 阶段 `go mod download` 的层也导回 Harbor，第一个镜像构建完成后后面三个直接命中缓存；`build-web` 单独用 `buildcache-web:main`，因为 npm 依赖层和 Go 层互不相干。`go mod download` 的产物必须落进镜像层，才能被 registry cache 带走。Harbor 证书由 cert-manager 内部 CA 签发，BuildKit 挂 `harbor-tls` 里的 `ca.crt`；BuildKit 取 registry cache token 和直接推送镜像时都走 Go 默认根证书池，所以还要把系统 CA 和内部 CA 合并后用 `SSL_CERT_FILE` 指过去，只配 `buildkitd.toml` 的 `ca` 会报 `x509: certificate signed by unknown authority`。build 最后用 `buildctl-daemonless.sh build ... --output type=image,name=$(params.image),push=true` 直接推送 Harbor，推送凭据来自挂载到 `/home/user/.docker/config.json` 的 `harbor-push`
+
+**门禁在构建之前**：`backend-ci` 依次执行 `go vet ./...`、`go build ./...`、`go test ./...`，`frontend-ci` 执行 `npm ci`、`npm run lint`、`npm run build`，任一失败后续 Task 不会启动，镜像也就不会进 Harbor。因为 Tekton step 以非 root 运行，`go build` 读工作目录中的.git文件时，由于`go build`的执行用户与clone step中的UID 65534不同，会报 `dubious ownership`。触发构建失败，所以`-buildvcs=false`让它不要读.git文件了，tag作为commit标识足够。 
+
+**最后一步：把新 tag 写回 GitOps 仓库**：`update-gitops` 是 Tekton 和 ArgoCD 的衔接点，它只改 manifest 仓库里的一个文件 `apps/micro-bl/values-prod.yaml`，把 `images.tag` 改成这次构建的 commit SHA
+
+```yaml
+# cicd/tekton/tasks/update-gitops.yaml 的 update step（节选）
+- name: update
+  image: mikefarah/yq:4.44.3
+  workingDir: $(workspaces.gitops.path)/repo
+  env:
+    - name: TAG
+      value: $(params.tag)
+  script: |
+    #!/bin/sh
+    set -eu
+    f="$(params.values-file)"      # 默认 apps/micro-bl/values-prod.yaml
+    yq -i '.images.tag = strenv(TAG) | .images.pullPolicy = "IfNotPresent"' "$f"
+    # 写后自检：images 段缺失或结构漂移时当场失败，坏 values 不进仓库
+    yq -e '.images.tag == strenv(TAG)' "$f" >/dev/null
+```
+
+```yaml
+# push step（节选）
+- name: push
+  image: alpine/git:2.45.2
+  workingDir: $(workspaces.gitops.path)/repo
+  env:
+    - name: GITOPS_USERNAME
+      valueFrom:
+        secretKeyRef: { name: gitops-token, key: username }
+    - name: GITOPS_TOKEN
+      valueFrom:
+        secretKeyRef: { name: gitops-token, key: token }
+  script: |
+    #!/usr/bin/env sh
+    set -eu
+    export GIT_ASKPASS="$(workspaces.gitops.path)/askpass.sh"
+    export GIT_TERMINAL_PROMPT=0
+    if git diff --quiet -- "$(params.values-file)"; then exit 0; fi
+    git add "$(params.values-file)"
+    git commit -q -m "chore(ci): bump images.tag to $(params.tag) [skip ci]"
+    until git push -q origin "HEAD:$(params.infra-branch)"; do
+      git pull -q --rebase origin "$(params.infra-branch)"
+    done
+```
+
+推送成功后，Codeup 上 manifest 仓库的 `main` 分支多了一个提交，ArgoCD 下一次 reconcile 就会看到这个变更，把 `apps-micro-bl` 标记为 OutOfSync 并自动同步；具体怎么渲染、怎么滚动更新见下一节 ArgoCD。
+
+### 总结tekton流程
+
+1. **GitHub push main**：开发者把代码 push 到 `main`，GitHub 用共享密钥对请求体计算 HMAC-SHA256 放进 `X-Hub-Signature-256`，向 `http://120.55.117.70:30081` 发 webhook。
+2. **EventListener 接收并校验**：`github-listener`（SA 为 `tekton-triggers-sa`）收到请求后，先由 `github` interceptor 校验签名、只接受 `push` 事件，再由 CEL 过滤 `body.ref == 'refs/heads/main'`；校验不过的请求直接拒绝，不生成 PipelineRun。
+3. **TriggerBinding 提取参数**：`github-push` Binding 把 webhook payload 映射成参数：`revision = body.after`（本次 push 的 commit SHA）、`branch = body.ref`、`repo-url` 固定为 ghfast 代理地址。
+4. **TriggerTemplate 渲染 PipelineRun**：`build-app` Template 用 Binding 的参数加上自己的默认值（`image-registry`、`infra-repo-url`、`infra-values-file`）生成一个 `build-app-xxxxx` PipelineRun：身份用 `tekton-build`、`fsGroup: 1000`、超时 `pipeline: 2h / tasks: 30m`；创建 `source`（2Gi RWO PVC）和 `gitops`（emptyDir）两个 workspace；
+5. **clone**：`git-clone` 按 `revision` 把业务仓库浅克隆进 `source` workspace，后续 Task 都从这块卷读源码。
+6. **backend-ci**：在 `source/server` 下依次执行 `go vet ./...`、`go build ./...`、`go test ./...`，设置 `GOFLAGS=-buildvcs=false` 避免 git 属主校验导致失败。
+7. **frontend-ci**：在 `source/web` 下依次执行 `npm ci`、`npm run lint`、`npm run build`。
+8. **构建 5 个镜像**：`build-user` → `build-video` → `build-interaction` → `build-worker` → `build-web` 依次执行 `build-scan-push`：
+   - 前四个以 `server` 为上下文、分别传 `target=user/video/interaction/worker`，共用 `buildcache-go:main` 缓存；
+   - 最后一个以 `web` 为上下文、`target` 为空，用 `buildcache-web:main` 缓存；
+   - 每个 Task 内 build step 用 rootless BuildKit 构建并用 `--output type=image,push=true` 直接推送到 Harbor 的 `120.55.117.70:30003/micro-bl/micro-bl-<component>:<commit-sha>`，不再经过 `image.tar` 和 skopeo。
+9. **update-gitops 回写 GitOps 仓库**：clone 用 `gitops-token`浅克隆 Codeup 的 manifest 仓库到 `gitops` workspace 的 `repo/`；update step 用 `yq -i` 把 `apps/micro-bl/values-prod.yaml` 的 `images.tag` 改成这次 commit SHA；push step 以 `tekton-ci[bot]` 身份提交 `chore(ci): bump images.tag to <sha> [skip ci]`，被拒绝时 rebase 重试最多 3 次。
+10. **ArgoCD 接管部署**：Codeup `main` 多了一个提交，ArgoCD 在 `timeout.reconciliation: 180s` 内轮询发现变更，用 Helm 渲染 `apps/micro-bl`（叠加 `values-prod.yaml`），标记 `OutOfSync` 后自动同步；Deployment 镜像字段变化触发滚动更新，新 Pod 用 `harbor-pull` 从 Harbor 拉新镜像并通过 `/ready` 后接入流量。
+
+### 当前流水线构建的不足
+
+- **并行度被 RWO PVC 锁死**：`build-video/interaction/worker/web` 之间没有真实依赖，`backend-ci` 和 `frontend-ci` 也没有依赖，只因为共享 `source` 这块 RWO 卷才被迫串行。改一行前端代码也要等 4 个 Go 镜像（4个go镜像也是串行）构建完，总时长等于所有阶段之和。
+- **构建阶段重复执行**：四个 Go 镜像分别触发一次 `build-scan-push`，每次都要重新进入 `builder` 阶段、解析构建上下文并导入/导出 registry cache；`server/Dockerfile` 里明明一次 `RUN` 就编译了四个二进制，但拆成四个 TaskRun 后，门禁阶段已经跑过 `go build`/`npm ci`，镜像构建又各跑一遍，前后端依赖安装和编译做了两次。
+- **触发粒度太粗**：任何一次 push 到 main 都全量构建 5 个镜像，没有按变更路径过滤；同分支连续 push 会并发起多个 PipelineRun，重复构建同一提交附近的代码，最后还要靠 `update-gitops` 的 rebase 重试兜底。
+- **共享缓存 tag 不可靠**：四个 Go 镜像共用 `buildcache-go:main`、前端用 `buildcache-web:main`，这是可变 tag。两个 PipelineRun 并发时会互相覆盖缓存（后写完的覆盖先写完的），缓存命中率不稳定；
+- **镜像拉取依赖公网**：Task step 用的 `golang:1.26`、`node:22-alpine`、`moby/buildkit`、`yq`、`alpine/git` 没有预热到节点或 Harbor，新节点首次跑流水线要先从 Docker Hub 拉一遍；构建里的 `apk`、`npm`、`go mod` 也走公网镜像源。
+- **可观测性缺失**：TaskRun 的耗时、失败率、排队时间没有接入 Prometheus，也没有清理策略，历史 PipelineRun/TaskRun 会一直堆积在 etcd 里。
+
+### 生产改进
+
+- **并行执行 TaskRun**：最常用做法是把 `source` 换成支持 `ReadWriteMany` 的 StorageClass（NFS/CSI 共享盘），`accessModes` 改成 `["ReadWriteMany"]`，clone 一次后所有 Task 共享读；然后 Pipeline 的 DAG 改成真正并行：`backend-ci`/`frontend-ci` 只依赖 `clone`，四个 Go 镜像只依赖 `backend-ci`，`build-web` 只依赖 `frontend-ci`，`update-gitops` 依赖全部构建完成。
+- **消除重复构建**：最常用做法是把四个 Go 镜像合并成一个 `build-go` Task，在同一个 Pod 里只启动一个 buildkitd，同一 daemon 上连续调用 `buildctl --opt target=user/video/interaction/worker` 构建四个 target，让 `builder` 阶段只执行和缓存一次；`build-web` 单独并行。门禁和镜像构建之间通过 workspace 传递产物（门禁产出 Go 二进制、`web/dist`，Dockerfile 只 `COPY` 产物）
+- **细粒度触发与并发控制**：最常用做法是在 Trigger 侧解析本次 push 的 changed files，只给受影响的服务设置构建参数，Task 用 `when` 跳过不相关构建；PR 只跑门禁，合并 main 才构建并回写 manifest；同分支新 push 取消旧的 PipelineRun，避免重复构建和 `update-gitops` 写冲突。注意当前 chart 所有组件共用同一个 `images.tag`，要部分构建需先把 values 拆成按组件的 tag（如 `images.user.tag`、`images.web.tag`），`update-gitops` 只回写实际构建过的组件，否则未构建的服务会因新 tag 镜像不存在而 `ImagePullBackOff`。
+
+**按路径过滤**：在 EventListener 的 CEL interceptor 里用 `overlays` 从 push payload 的 `commits[].added/modified/removed` 算出两个参数：
+
+```yaml
+# EventListener 的 cel interceptor
+- ref:
+    name: cel
+  params:
+    - name: filter
+      value: "body.ref == 'refs/heads/main'"
+    - name: overlays
+      value: |
+        - key: build-go
+          expression: >-
+            string(body.commits.exists(c,
+              c.added.exists(f, f.startsWith('server/')) ||
+              c.modified.exists(f, f.startsWith('server/')) ||
+              c.removed.exists(f, f.startsWith('server/'))))
+        - key: build-web
+          expression: >-
+            string(body.commits.exists(c,
+              c.added.exists(f, f.startsWith('web/')) ||
+              c.modified.exists(f, f.startsWith('web/')) ||
+              c.removed.exists(f, f.startsWith('web/'))))
+```
+
+```yaml
+# TriggerBinding 把扩展字段映射成参数
+params:
+  - name: build-go
+    value: $(extensions.build-go)
+  - name: build-web
+    value: $(extensions.build-web)
+```
+
+```yaml
+# Pipeline 中按条件跳过不相关构建（build-go 是合并后的 Go 构建 Task）
+- name: build-go
+  taskRef: { name: build-go }
+  when:
+    - input: "$(params.build-go)"
+      operator: in
+      values: ["true"]
+
+- name: build-web
+  taskRef: { name: build-scan-push }
+  when:
+    - input: "$(params.build-web)"
+      operator: in
+      values: ["true"]
+```
+
+**按组件 tag 回写**：当前 chart 所有组件共用 `images.tag`，改成按组件 tag 后 `update-gitops` 才能只更新实际构建过的服务：
+
+```yaml
+# apps/micro-bl/values.yaml（改造后）
+images:
+  registry: 120.55.117.70:30003/micro-bl
+  pullPolicy: IfNotPresent
+  user: { tag: stable }
+  video: { tag: stable }
+  interaction: { tag: stable }
+  worker: { tag: stable }
+  web: { tag: stable }
+```
+
+```sh
+# built-components 由 Trigger 根据 build-go/build-web 拼出，如 "user,video,interaction,worker"
+for c in $(echo "$(params.built-components)" | tr ',' ' '); do
+  yq -i ".images.${c}.tag = strenv(TAG)" "$f"
+done
+yq -i '.images.pullPolicy = "IfNotPresent"' "$f"
+```
+
+**PR 与 main 分流**：PR 用单独的 Trigger/Template，只生成 `clone → backend-ci → frontend-ci` 的 `pr-ci` PipelineRun，不构建镜像、不写 manifest：
+
+```yaml
+# 只接 pull_request 事件，只跑门禁
+- name: github-pr
+  interceptors:
+    - ref: { name: github }
+      params:
+        - name: secretRef
+          value: { secretName: github-webhook-secret, secretKey: secretToken }
+        - name: eventTypes
+          value: ["pull_request"]
+    - ref: { name: cel }
+      params:
+        - name: filter
+          value: "body.action in ['opened', 'synchronize', 'reopened']"
+  bindings:
+    - ref: github-pr      # revision = body.pull_request.head.sha
+  template:
+    ref: pr-ci
+```
+
+**同分支并发控制**：给 PipelineRun 打分支 label，新触发时取消同分支仍在 Running 的旧 PipelineRun（可在自定义 webhook/controller 里做，或在 Pipeline 开头加一个 `cancel-previous` Task，需要给对应 SA 增加 `list/patch pipelineruns` 权限）：
+
+```yaml
+# TriggerTemplate 里给 PipelineRun 打标签
+metadata:
+  generateName: build-app-
+  labels:
+    app.kubernetes.io/part-of: micro-bl
+    micro-bl/ref: main
+```
+
+```sh
+# 取消同分支旧的 Running PipelineRun（current 为本次新建的名称）
+for pr in $(kubectl -n platform-system get pipelinerun \
+  -l app.kubernetes.io/part-of=micro-bl,micro-bl/ref=main \
+  -o jsonpath='{range .items[?(@.status.phase=="Running")]}{.metadata.name}{"\n"}{end}'); do
+  [ "$pr" = "$current" ] && continue
+  kubectl -n platform-system patch "pipelinerun/$pr" --type=merge \
+    -p '{"spec":{"status":"Cancelled"}}'
+done
+```
+- **解决缓存tag问题**：
+```sh
+# 依赖缓存 tag：只跟依赖清单和 Dockerfile 变化，业务代码变更不会改它
+GO_DEPS_KEY=$(cat server/go.mod server/go.sum server/Dockerfile | sha256sum | cut -c1-16)
+WEB_DEPS_KEY=$(catweb/package-lock.json web/Dockerfile | sha256sum | cut -c1-16)
+```
+| 维度 | 固定 tag `buildcache-go:main` | 按依赖内容生成 tag |
+|---|---|---|
+| 并发构建 | 所有构建都写同一个 tag，后完成的覆盖先完成的，缓存命中不稳定 | 依赖或 Dockerfile 不同就写不同 tag，互不覆盖 |
+| 依赖升级 | 新依赖缓存直接覆盖旧 tag，旧依赖缓存丢失 | 自动生成新 tag，旧依赖 tag 仍保留 |
+| 回滚 | 回滚到旧依赖时缓存可能已被覆盖，需要重新下载 | 旧依赖 tag 还在，可直接命中 |
+| 命中稳定性 | 是否命中取决于最后一次是谁写的 | 依赖没变就稳定命中同一 tag |
+| 可排查性 | tag 里看不出对应哪套依赖 | tag 就是依赖指纹，能对应到具体依赖版本 |
+
+- **解决镜像拉取依赖公网**：把 Task step 用的工具镜像（`golang:1.26`、`node:22-alpine`、`moby/buildkit`、`yq`、`alpine/git`）提前同步到 Harbor，Task 里的 `image` 改成 Harbor 地址，由 `imagePullSecrets: harbor-push` 拉取，构建内部 `apk`、`npm`、`go mod` 继续使用国内镜像源（Alpine 换阿里云、npm 用 npmmirror、`GOPROXY=goproxy.cn`），基础镜像层也可以通过 registry cache 预热。
+
+- **Git 仓库与 webhook**：生产上 Git 仓库和 ArgoCD 一般都在内网，不能让公网 Git 直接回调集群。做法是给 ArgoCD server 配内网域名（如 `argocd.internal.example.com`）+ TLS Ingress，Git 仓库 webhook 填 `https://argocd.internal.example.com/api/webhook`，Ingress/防火墙只放行 Git 服务器 IP，并配置 webhook secret 校验；如果 Git 是 SaaS 或跨 VPC，可以通过反向代理/专线把 webhook 转发到内网 ArgoCD，同时保留 `timeout.reconciliation` 轮询兜底。不要用 NodePort + `server.insecure` 暴露 webhook。
+
+- **解决可观测性缺失**：Tekton controller 默认在 `tekton-pipelines` 命名空间暴露 `9090/metrics`，在 `observability/prometheus/manifests/` 加 `PodMonitor` 抓取 controller（`namespaceSelector` 放开 `tekton-pipelines`），`kubectl apply -k` 后到 Prometheus `/targets` 确认 `up=1`；在 Grafana 配面板展示 PipelineRun 构建次数、P95 耗时、失败率（如 controller 的 `pipelinerun_count`、`pipelinerun_duration_seconds` 系列指标），并配置失败/耗时告警；历史 PipelineRun/TaskRun 用 Tekton Pruner 或定时 CronJob 按保留天数清理，避免 etcd 堆积。
+
+### Tekton RBAC
+
+**两个 ServiceAccount**
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tekton-triggers-sa
+  namespace: platform-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tekton-build
+  namespace: platform-system
+imagePullSecrets:
+  - name: harbor-push
+automountServiceAccountToken: false
+```
+
+- `tekton-triggers-sa` 给 EventListener sink 用（EventListener 的 `serviceAccountName`），它需要调 apiserver 创建 PipelineRun、监听 Trigger 资源
+- `tekton-build` 给 TaskRun Pod 用（PipelineRun 的 `taskRunTemplate.serviceAccountName`），不绑定任何 Role，且 `automountServiceAccountToken: false`；它需要的凭据由 Task 按需挂载 Secret 卷（`harbor-push`、`harbor-tls` 的 `ca.crt`、`gitops-token`），Task step 只跑 git、buildctl、yq，不调 apiserver。
+
+**`tekton-triggers-sa` 的 Role 和 RoleBinding**
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tekton-triggers-create-pipelinerun
+  namespace: platform-system
+rules:
+  - apiGroups: ["tekton.dev"]
+    resources: ["pipelineruns"]
+    verbs: ["create", "get", "list", "watch"]
+  - apiGroups: ["tekton.dev"]
+    resources: ["pipelines", "tasks"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["github-webhook-secret"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tekton-triggers-create-pipelinerun
+  namespace: platform-system
+subjects:
+  - kind: ServiceAccount
+    name: tekton-triggers-sa
+    namespace: platform-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tekton-triggers-create-pipelinerun
+```
+
+- `apiGroups: ["tekton.dev"]` 对应 Tekton Pipelines 的资源，`pipelineruns` 只给 `create/get/list/watch`，`pipelines`/`tasks` 只读，供 TriggerTemplate 渲染时读取；
+- `apiGroups: [""]` 是核心组，`resourceNames: ["github-webhook-secret"]` 把 Secret 权限收窄到这一个对象，只允许 `get`，读不到 `gitops-token`、`harbor-push` 等凭据。
+
+**Trigger 资源和集群级资源**
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tekton-triggers-eventlistener
+  namespace: platform-system
+rules:
+  - apiGroups: ["triggers.tekton.dev"]
+    resources: ["eventlisteners", "triggerbindings", "triggertemplates", "triggers", "interceptors"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tekton-triggers-eventlistener
+  namespace: platform-system
+subjects:
+  - kind: ServiceAccount
+    name: tekton-triggers-sa
+    namespace: platform-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tekton-triggers-eventlistener
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: micro-bl-tekton-triggers-cluster
+rules:
+  - apiGroups: ["triggers.tekton.dev"]
+    resources: ["clusterinterceptors"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: micro-bl-tekton-triggers-cluster
+subjects:
+  - kind: ServiceAccount
+    name: tekton-triggers-sa
+    namespace: platform-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: micro-bl-tekton-triggers-cluster
+```
+
+- `apiGroups: ["triggers.tekton.dev"]` 对应 Triggers 的资源；EventListener sink 启动时会对 `eventlisteners`、`triggerbindings`、`triggertemplates`、`triggers`、`interceptors` 开 informer 缓存，所以需要这些资源的 `get/list/watch`；
+- `ClusterInterceptor` 是集群级资源，命名空间 Role 管不到，必须用 `ClusterRole` + `ClusterRoleBinding` 绑定给 `tekton-triggers-sa`；
+
+### 3. ArgoCD：GitOps 持续部署
+
+#### apps of apps
+项目用的是 App of Apps：不把业务 Application 直接手工 apply，而是先 apply 一个根 Application，由它同步 `cicd/argocd/applications/prod` 目录，目录里的每个 YAML 就是一个子 Application，再由子 Application 去同步各自的清单。
+
+根 Application 只在 bootstrap 时手工 apply 一次：
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+spec:
+  project: micro-bl
+  source:
+    repoURL: https://0xkyoubit-cn-hangzhou.devops.aliyuncs.com/codeup/phx3334/micro-bl--manifest.git
+    targetRevision: main
+    path: cicd/argocd/applications/prod
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ApplyOutOfSyncOnly=true
+```
+
+`cicd/argocd/applications/prod` 下放业务子 Application：
+
+```yaml
+# apps-micro-bl.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: apps-micro-bl
+  namespace: argocd
+spec:
+  project: micro-bl
+  source:
+    repoURL: https://0xkyoubit-cn-hangzhou.devops.aliyuncs.com/codeup/phx3334/micro-bl--manifest.git
+    targetRevision: main
+    path: apps/micro-bl
+    helm:
+      valueFiles:
+        - values-prod.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: micro-bl
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ApplyOutOfSyncOnly=true
+```
+
+#### 同步和发布过程
+
+一次代码发布在 GitOps 侧是“改一个 values 字段 → ArgoCD 发现 → 重新渲染 → 滚动更新”，具体过程：
+
+1. **Tekton 回写 tag**：`update-gitops` 用 `yq` 改 manifest 仓库的 `apps/micro-bl/values-prod.yaml`，把 `images.tag` 从旧的 commit SHA 换成这次构建的 SHA。chart 模板没有任何改动，变的只有这一个文件：
+
+```yaml
+# apps/micro-bl/values-prod.yaml（回写后的变化）
+images:
+  tag: be018ee4a94cede785eac28bbb548bb6dfc54e13   # 上一次的 SHA → 本次构建的 SHA
+  pullPolicy: IfNotPresent
+```
+2. **push 到 manifest 仓库**：提交信息是 `chore(ci): bump images.tag to <sha> [skip ci]`，推送到 Codeup 的 `main` 分支。
+3. **ArgoCD 发现变更**：没有配 webhook，ArgoCD 靠轮询仓库，`timeout.reconciliation: 180s` 决定最慢多久发现一次新提交；发现后 repo-server 重新渲染：`apps-micro-bl` 用 Helm 渲染，`_helpers.tpl` 里的 `micro-bl.image` 按 `<registry>/micro-bl-<component>:<tag>` 拼出 5 个业务镜像的完整地址。
+4. **对比并自动同步**：controller 把渲染结果和集群实时状态对比，发现 Deployment 的镜像变了就标记为 `OutOfSync`，因为开了 `automated`，直接 apply；`ApplyOutOfSyncOnly=true` 让没有变化的资源跳过，减少 API 调用；`prune: true` 会删掉 Git 里已经移除的资源。
+5. **滚动更新**：Deployment 的 `image` 字段变化触发滚动更新，新 Pod 通过 `/ready` 探针后才接流量，kubelet 用 `micro-bl` 命名空间里的 `harbor-pull` Secret 从 Harbor 拉新镜像（tag 是 commit SHA，配合 `IfNotPresent` 不会误用节点上的旧镜像）。
+6. **漂移纠正**：`selfHeal: true` 表示有人手工 `kubectl edit` 改了 ArgoCD 管理的资源，会被下一轮 reconcile 改回 Git 里的状态。所以调参要改 values 并提交，而不是直接改集群。（本项目中还有HPA/KEDA这些，会自动扩缩容，为避免冲突，都要用 ignoreDifferences 划出豁免区，否则 selfHeal 与对方控制器互相拉扯，Pod 反复重启。）
+
+#### ArgoCD权限
+
+ArgoCD 的权限分两层：
+
+- **AppProject 白名单**：限制“能从哪个仓库拉、能同步到哪个命名空间、能创建哪些集群级资源”，当前 `micro-bl` 项目只允许 manifest 仓库、六个目标命名空间，以及 `Namespace`/`ClusterIssuer` 两类集群资源；
+- **仓库凭据分离**：ArgoCD 只需要 manifest 仓库的只读凭据（`codeup-credentials`），写权限只给 Tekton 的 `gitops-token`，ArgoCD 不直接改 Git。
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: micro-bl
+  namespace: argocd
+spec:
+  sourceRepos:
+    - https://0xkyoubit-cn-hangzhou.devops.aliyuncs.com/codeup/phx3334/micro-bl--manifest.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: argocd
+    - server: https://kubernetes.default.svc
+      namespace: micro-bl
+    - server: https://kubernetes.default.svc
+      namespace: middleware
+    - server: https://kubernetes.default.svc
+      namespace: observability
+    - server: https://kubernetes.default.svc
+      namespace: platform-system
+    - server: https://kubernetes.default.svc
+      namespace: istio-system
+  clusterResourceWhitelist:     #只允许application创建的集群资源
+    - group: ""
+      kind: Namespace          # 核心 API 组的 Namespace
+    - group: cert-manager.io
+      kind: ClusterIssuer     # cert-manager 的集群级签发者
+```
+
+#### 生产上 ArgoCD 最佳实践
+
+先明确管理边界：当前项目 ArgoCD 只同步 `apps-micro-bl` 这一个业务 Helm chart，集群引导、Istio 控制面、Harbor、Tekton 平台、中间件和可观测栈都不归它管；生产上并不是“要么全交给 ArgoCD、要么都不用”，而是按组件属性分层：
+
+| 组件类型 | 是否交给 ArgoCD | 原因 |
+|---|---|---|
+| 集群引导、CNI、ArgoCD 自身 | 不交给 | ArgoCD 启动前就要存在，存在先有鸡还是先有蛋的问题 |
+| 无状态平台组件（cert-manager、Istio 配置、Tekton、可观测配置等） | 可以交给 | 声明式、无状态、适合 GitOps 和漂移检测 |
+| 有状态组件（MySQL、Redis、Kafka、MinIO、Harbor） | 谨慎，通常单独 Application + 手动 sync/审批 | 数据面变更风险高，不适合无人值守自动同步 |
+| 业务应用 | 交给 | 与 CI 回写镜像 tag 配合，形成完整发布闭环 |
+
+如果要把平台组件也纳入 ArgoCD，需要同步扩大 AppProject 的 `sourceRepos`/`destinations`/`clusterResourceWhitelist`，并把平台和应用拆到不同 AppProject 或 ArgoCD 实例，避免权限和变更互相影响。
+
+1. **Git 是唯一事实来源，CI 不直接操作集群**：业务仓库只负责代码，CI 只构建镜像并回写 manifest 仓库的镜像 tag，所有部署变更都通过 manifest 仓库提交；禁止手工 `kubectl edit` 已托管资源，调参改 values/overlay 后提交。
+2. **仓库和权限隔离**：业务仓库与 manifest 仓库分开；平台团队、应用团队分别建 AppProject，各自限定 `sourceRepos`、`destinations`、`namespaceResourceWhitelist` 和 `clusterResourceWhitelist`
+3. **App of Apps / ApplicationSet 分层管理**：应用数量少时用 App of Apps，应用多或需要按集群/环境批量生成时用 ApplicationSet；平台组件和业务组件分 Application，配 `sync-wave` 保证 CRD/operator/基础设施先于业务资源，`sync-wave` 只用于同步顺序，复杂流程交给 Job 或 hook。
+4. **同步策略保守但可预期**：
+   ```yaml
+   syncPolicy:
+     automated:
+       prune: true
+       selfHeal: true
+     syncOptions:
+       - ApplyOutOfSyncOnly=true     #只对状态是`OutOfSync` 的资源执行 apply，已经和 Git 一致的资源跳过，减少 API 调用和同步耗时；
+       - CreateNamespace=true        #如果`destination.namespace` 指定的命名空间不存在，ArgoCD 自动创建它
+       - PrunePropagationPolicy=foreground    #级联删除，当 Git 里删除了某个资源、ArgoCD 执行 prune 删除它时先删依赖它的子资源，等子资源删完再删它本身；
+       - PruneLast=true             #把 prune 放到同步的最后阶段，适合“新旧资源替换”场景，避免先删旧的后新的还没起来造成中断。
+   ```
+5. **变更发现用 webhook + 轮询兜底**：生产上一般配置 Git 仓库 webhook 指向 ArgoCD 的 `/api/webhook`，push 后秒级触发 refresh，并配 secret 校验；同时保留 `timeout.reconciliation`作为轮询兜底，防止 webhook 丢失或 Git 服务无法回调时长期不同步。当前项目因为 Codeup 无法回调内网 ArgoCD，只用轮询也是合理的；如果 Git 服务能访问 ArgoCD 入口（TLS Ingress），再补 webhook。
+6. **可观测性**：当前项目还没有把 ArgoCD 接入 Prometheus，`observability/prometheus/manifests/` 里没有 ArgoCD 的 `ServiceMonitor`/`PodMonitor`；ArgoCD 组件默认暴露的指标端点是 `argocd-application-controller:8082/metrics`、`argocd-server:8083/metrics`、`argocd-repo-server:8084/metrics`、`argocd-applicationset-controller:8080/metrics`。生产上应补对应的 ServiceMonitor/PodMonitor（`namespaceSelector` 放开 `argocd` 命名空间），在 Grafana 配同步状态、`OutOfSync`、同步失败、reconcile 耗时面板，并对持续 `OutOfSync` 或同步失败告警。
