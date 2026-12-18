@@ -146,28 +146,18 @@ rules:
 | `delete` | DELETE | 删除单个资源 | `kubectl delete pod xxx` |
 | `deletecollection` | DELETE | 批量删除 | `kubectl delete pods --all` |
 
-两个高频坑：
-
-1. **apply 更新走的是 patch 不是 update**——角色只给 `update` 不给 `patch`，`kubectl apply` 更新已有资源照样 403，`kubectl replace` 才吃 update；
-2. **子资源的动词别想当然**：`kubectl logs` = `get` + `pods/log`；`kubectl exec`（以及 `attach`、`port-forward`）= **`create` + 子资源**——`pods/exec` 写成 `get` 进容器直接 403：
-
 ```yaml
 rules:
+# 规则 1：看日志。kubectl logs 实际发的是 GET .../pods/<pod名>/log
+- apiGroups: [""]                # "" 表示核心 API 组，pods 就在这个组里
+  resources: ["pods/log"]        # pods 的主资源 + log 子资源，单独授权，不用再给 pods 本身权限
+  verbs: ["get"]                 # HTTP GET → 动词 get
+
+# 规则 2：进容器。kubectl exec 实际发的是 POST .../pods/<pod名>/exec
 - apiGroups: [""]
-  resources: ["pods/log"]     # 只给子资源就够看日志，pods 本身都不用给
-  verbs: ["get"]
-- apiGroups: [""]
-  resources: ["pods/exec"]
-  verbs: ["create"]           # exec 是 create 不是 get
+  resources: ["pods/exec"]       # exec 是 pods 的子资源
+  verbs: ["create"]              # HTTP POST → 动词 create（写成 get 会 403）
 ```
-
-另有三个特殊动词，和 RBAC 自身/身份冒充有关，了解即可：
-
-| verb | 作用 |
-| --- | --- |
-| `bind` | 允许把某个角色**绑定给他人，即使自己没有该角色的权限**——给"只管授权、不碰资源"的委派管理员用 |
-| `escalate` | 允许创建/修改出**包含自己没有的权限**的 Role——默认 K8s 拒绝你造出比自己更大的角色（防自提权），有此动词才放行 |
-| `impersonate` | 允许以他人身份发请求（`kubectl --as=alice`，前面排查用的 `--as` 就靠它）——拥有者等于能冒充任何人，慎授 |
 
 ClusterRole 结构和 Role 完全一样，区别是不属于任何 namespace，管的是集群级资源：
 
@@ -344,11 +334,6 @@ kubectl get/create pods -n team-a
               准入控制（LimitRange/ResourceQuota 校验）
               → 写入 etcd → 控制器看到变化，开始调谐
 ```
-
-
-
-
-
 ## RBAC 管理与实战
 
 ### 使用 kubectl 管理 RBAC 资源
