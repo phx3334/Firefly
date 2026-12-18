@@ -210,6 +210,36 @@ rootless：  buildkitd → fork（沿用 buildkitd 的 ns）→ chroot 到 merge
 
 **⑦ 收尾**。`buildctl` 打印退出码 → daemonless 脚本杀掉 buildkitd → step 容器的 entrypoint 把退出码经由 Tekton 的 termination message 交回 kubelet → Pod 内下一个 step 启动或整个 TaskRun 判失败。**state 目录（`~/.local/share/buildkit`）随容器一起消失**。
 
+#### K8s 里的安全配置与完整命令
+
+rootless buildkitd 在 Pod 里的最小 securityContext：
+
+```yaml
+securityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+  seccompProfile:
+    type: Unconfined      # 默认 seccomp 会拦 unshare(CLONE_NEWUSER)
+  appArmorProfile:
+    type: Unconfined      # 老集群的默认 AppArmor profile 会拦 userns / mount
+```
+
+state 目录按形态选：TaskRun 这种一次性 Pod 用 emptyDir 就够（反正每次从零开始，缓存全靠 registry cache）；长期运行的 buildkitd Deployment 才挂 PVC（对应前面"数据跟着 buildkitd 进程走"那张表）。
+
+项目里的完整参数示例：
+
+```bash
+buildctl-daemonless.sh build \
+  --frontend dockerfile.v0 \
+  --local context=. --local dockerfile=. \
+  --opt target=final \
+  --import-cache type=registry,ref=harbor.mycompany.com/buildcache-go:main \
+  --export-cache type=registry,ref=harbor.mycompany.com/buildcache-go:main,mode=max \
+  --output type=image,name=harbor.mycompany.com/vote/app:$GIT_SHA,push=true
+```
+
+项目案例：五个镜像只共用 `buildcache-go` / `buildcache-web` 两个缓存 tag，Go 服务（vote/result/worker）都往 `buildcache-go` 导出，各自的 manifest 互相覆盖，源码层缓存留不住；同时每个 Task 都各自编译一遍。改进方向有两个：公共编译逻辑合并成一个 `build-go` Task，产物经 workspace 传给下游镜像阶段；缓存 tag 按 6.1 的策略拆开（依赖 tag 按哈希、源码 tag 带 commit）。
+
 ## 六、BuildKit 常见使用场景
 ### 6.1 CI/CD 远程缓存共享
 
@@ -222,14 +252,25 @@ CI 构建节点（GitLab Runner、GitHub Actions、Jenkins Agent、Tekton TaskRu
 
 结论只有一句：**要跨节点复用的东西必须落进层，只想省编译时间的才用 cache mount。**
 
-每个 TaskRun 是一个新 Pod，`buildctl-daemonless.sh` 每次 fork 一个全新 buildkitd，state 目录从零开始，只有 registry cache 能跨 Pod 存活。所以用`--import-cache`命中harbor中的缓存是必须的
+每个 TaskRun 是一个新 Pod，`buildctl-daemonless.sh` 每次 fork 一个全新 buildkitd，state 目录从零开始，只有 registry cache 能跨 Pod 存活。所以用 `--import-cache` 命中 Harbor 中的缓存是必须的。
 
 剩下的实践：
-- **CI 里写`mode=max`**：除非确认构建是单阶段且不装依赖，否则默认的 `min`只导出最终镜像用到的层的缓存（也就是只有 -o那部分数据）。
-- **cache镜像用独立 tag**：如 `app:buildcache`，这个镜像tag一般不变化，只覆盖，避免`import`不到最新缓存。
-- **认证要给到 buildkitd**：`--import-cache` / `--export-cache` 同样要登录仓库，rootless 不继承step容器内的 `docker login`，把 `config.json` 挂到 `/home/user/.docker/`。
-- 业务镜像的tag一般后缀是commit id,这样不会重复，也就不会覆盖历史业务镜像，使得具备一定时间范围内的业务回滚能力。
+- **CI 里写 `mode=max`**：默认的 `min` 只导出最终镜像用到的层（也就是 `-o` 那部分）的缓存；`max` 导出所有阶段——依赖层和源码/编译层都在里面。源码变更靠 cache key 让 `COPY`/`RUN` 失效，而不是靠换 tag。
+- **认证要给到 buildkitd**：`--import-cache` / `--export-cache` 同样要登录仓库，rootless 不继承 step 容器内的 `docker login`，把 `config.json` 挂到 `/home/user/.docker/`。
+- 业务镜像的 tag 一般后缀是 commit id，这样不会重复，也就不会覆盖历史业务镜像，具备一定时间范围内的回滚能力。
 - 需要制定 Harbor 生命周期策略（Retention），比如保留 30 天以内的业务镜像，或者每个服务只保留最近 20 个版本。
+
+**缓存 tag 策略**：固定可变 tag（如 `buildcache-go:main`）单任务没问题，并发构建时会互相覆盖——后完成的 manifest 里没有另一条流水线的层，旧源码层直接消失，表现为缓存命中率忽高忽低。常见做法：
+
+| 策略 | 写法 | 解决什么 |
+| --- | --- | --- |
+| 依赖层单独缓存 | `buildcache-go:dep-<hash(go.mod+go.sum+Dockerfile)>`、`buildcache-web:dep-<hash(package-lock.json+Dockerfile)>` | 依赖不变就永远命中，不被源码构建覆盖 |
+| 源码/编译层 | 用 commit 或子树哈希做 tag，天然不可变 | 不覆盖历史缓存，可回滚、可并行 |
+| 写入分工 | main 分支 `--export-cache`；PR 只 `--import-cache` | PR 之间不互相覆盖，也不污染主线缓存 |
+| 同分支并发 | 流水线并发限制为 1，或 tag 带 commit | 避免同分支并发写同一个 tag |
+
+- 覆盖 tag 后旧 blob **不会立即删除**，只是变成未被引用，等 Harbor GC / retention 清理；缓存仓库按"层"占空间，retention 不能只看 tag 数。
+- **Harbor 缓存治理**：`buildcache-*` 放独立项目/仓库并单独配 retention，不和业务镜像共用规则；不要给缓存仓库开 tag 不可变（否则可变 tag 覆盖直接失败）；不要用 `ignore-error=true` 静默吞掉缓存导入/导出失败——CI 照样全绿但缓存可能早已失效，至少要留日志/指标，把构建耗时和缓存命中率纳入监控。
 
 **本地cache和harbor cache选择**：
 
@@ -242,7 +283,7 @@ CI 构建节点（GitLab Runner、GitHub Actions、Jenkins Agent、Tekton TaskRu
 不管哪种形态，Dockerfile 都按「同一路径二选一」来写：
 
 - **依赖路径**（`/go/pkg/mod`、`~/.m2`、`node_modules`）：要么落层，要么挂 mount，不要两个都想要。
-- **编译缓存路径**（`/root/.cache/go-build`、`target/`）：只挂 mount，临时构建容器退出后直接销毁。因为它并不能作为缓存，作为缓存镜像进入harbor浪费存储空间
+- **编译缓存路径**（`/root/.cache/go-build`、`target/`）：只挂 mount，临时构建容器退出后直接销毁。因为它并不能作为缓存，作为缓存镜像进入 Harbor 浪费存储空间。
 
 ### 6.2 安全注入敏感凭证
 
@@ -303,6 +344,25 @@ docker buildx build \
 ```
 
 需要本地跑一个跨架构镜像验证时，再装 binfmt：`docker run --privileged --rm tonistiigi/binfmt --install all`。它是**节点级**的内核注册，镜像里装没用。
+
+### 6.4 缓存命中规则
+
+cache key 由「指令本身 + 输入内容」共同决定：
+
+- **COPY/ADD**：被拷文件的内容与路径，受 `.dockerignore` 影响，改一个字节对应层就失效；
+- **ARG/ENV**：值参与 key；`ARG` 放在 `FROM` 之前且每次注入不同值（如 build number），后面整个阶段一起失效；
+- **基础镜像**：取 digest 而不是 tag，`FROM img:latest` 上游一更新就全量失效；
+- **RUN**：命令行文本参与 key，但 `apt-get update`、`curl` 这类网络命令的实际内容不参与——同样的 key 可能复用一份过期的包列表；
+- **不进 key 的**：secret 内容、cache mount 里的数据，改它们不会让对应 RUN 失效。
+
+常见不命中原因（`COPY . .` 带进无关文件、`ARG` 放在 `FROM` 前、非确定性命令）在下一节排错里已列，这里给清理与强制参数：
+
+```bash
+buildctl du                                   # 看本地 state 目录缓存占用明细
+buildctl prune --keep-storage 20GB            # 回收本地缓存，保留最近 20GB
+docker buildx build --no-cache .              # 全量不用缓存
+docker buildx build --no-cache-filter builder .  # 只让指定阶段重新执行（如依赖阶段）
+```
 
 ## 七、排错的思路
 
