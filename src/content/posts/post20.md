@@ -247,14 +247,15 @@ spec:
    ```text
    CSR= 公钥 + 申请的域名（SAN 扩展）+ 申请人信息 + 用自己私钥做的签名
    ```
-   末尾那个签名的作用是**自证持有私钥**——CA 能用 CSR 里的公钥验签通过，就证明生成者手里确有对应私钥。这份 CSR 随后进第 4 步 Order 资源的 `csr` 字段，作为申请材料提交给 CA。
-4. **落成内部资源 Order + Challenge**：
+   末尾那个签名的作用是**自证持有私钥**——CA 能用 CSR 里的公钥验签通过，就证明生成者手里确有对应私钥。这份 CSR 先存进第 4 步 Order 资源的 `csr` 字段，完成域名验证，全部通过后到第 6 步 finalize 时才提交。
+4. **落成内部资源 Order + Challenge（向 CA 创建 ACME 订单）**：
    ```text
    Certificate（你声明的）
      └─ Order（每张证书一个，cert-manager 内部资源，状态机 Pending→Valid/Failed）
           └─ Challenge（每个域名一个，域名验证过程，Pending→Valid）
                └─ 全部 Valid → finalize → 写回 Secret
    ```
+   controller 向 CA 发 ACME 协议的 newOrder 请求，**请求里只有要签的域名清单，不带 CSR**；CA 返回订单 ID、每个域名对应的授权和挑战信息。集群里的 Order、Challenge 资源只是把 CA 侧的订单进度镜像成本地对象，方便 `kubectl` 查看和排障。
 5. **执行域名验证（走哪条由 ClusterIssuer 的 solvers 决定，二选一）**：
    - **先补一下 token 是什么、从哪来**：ACME 是协议（RFC 8555），cert-manager 按它的规范找 Let's Encrypt 这类 CA 走流程。第 4 步的 Order 提交给 CA 后，CA 会针对每个待验证域名返回一个 challenge，里面的 `token` 是 **CA 现生成的一串随机值**（每个域名每个 challenge 一个，用完即废）。它唯一的作用是**证明响应者确实控制这个域名**
    - **验证串怎么算**：验证串把随机 token 和下单账户绑在一起；CA 验证时自己按同样公式算一遍，对得上就确认"既是你下的单、又控制这个域名"。HTTP-01 放验证串明文，DNS-01 放验证串的 SHA-256 摘要。
@@ -270,11 +271,11 @@ spec:
    | 不适合 | 通配符（机制上做不到）；80 打不通的内网服务 | 不愿交出 DNS 权限的高安全场景；|
    | 选择倾向 | **默认选它**：零凭据、链路直观、故障一眼可见 | 只在有通配符/内网诉求时上，凭据按最小权限给、定期轮换 |
    
-6. **finalize 签发（叶子证书此刻才诞生，中间证书本来就有）**：该 Order 下所有 Challenge 都 Valid → controller 把第 3 步的 CSR 提交给 CA 的签发服务器，CA 现场做两件事：
+6. **finalize 签发（叶子证书此刻才诞生，中间证书本来就有）**：该 Order 下所有 Challenge 都 Valid → controller 发起 finalize 请求，**第 3 步的 CSR 提交给 CA 的签发服务器**，CA 做两件事：
    - **现签叶子证书**：从 CSR 里取出公钥和 dnsNames，配上有效期、序列号等字段拼成证书主体，用**中间 CA 的私钥**做数字签名——这张就是你的终端实体证书（叶子证书）；
-   - **附带中间证书**：它**不是为你现生成的**——CA 的中间签发者（如 Let's Encrypt 的 R11/E5/E6）早已由根 CA 预先签好，私钥常年锁在 CA 的 HSM 硬件安全模块里；签发 API 的响应里直接附上"叶子 + 中间"，让客户端能顺链找到根：
+   - **中间证书**：中间CA（如 Let's Encrypt 的 R11/E5/E6）早已由根 CA 预先签好，私钥常年锁在 CA 的 HSM 硬件安全模块里；所以 CA 的签发接口会一次性把“新签的叶子证书 + 现成的中间证书”一起返回
    整条链回传 → Order 变为 Valid。
-7. **写回 Secret 并生效**：controller 把 CA 返回的证书链（**叶子在前、中间在后**拼成 PEM）写进 `tls.crt`、第 3 步本地生成的私钥写进 `tls.key`，创建/更新成 `kubernetes.io/tls` 类型的 Secret `blog-tls`（就是 ingress `tls.secretName` 引用的那个）。ingress-nginx watch 到 Secret 变化 → 热 reload nginx 的 SSL 配置 → 443 端口换上新证书，浏览器刷新即可看到。
+7. **写回 Secret 并生效**：controller 把 CA 返回的叶子证书+中间证书拼成 PEM，写进 `tls.crt`、第 3 步本地生成的私钥写进 `tls.key`，创建/更新成 `kubernetes.io/tls` 类型的 Secret `blog-tls`（就是 ingress `tls.secretName` 引用的那个）。ingress-nginx watch 到 Secret 变化 → 热 reload nginx 的 SSL 配置 → 443 端口换上新证书，浏览器刷新即可看到。
 8. **状态回填**：每一步 controller 都把进展写回 `Certificate.status`
 9. **持续续期（核心价值）**：controller 每天巡检所有 Certificate，当到达 `renewalTime`（默认约为有效期的 1/3 处，90 天证书即剩约 30 天）→ 自动重复第 3-7 步签一张新证书 → 覆盖同一个 Secret → nginx reload，业务全程无感。
 
