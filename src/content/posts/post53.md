@@ -60,8 +60,7 @@ docker CLI ──HTTP──> dockerd ──gRPC──> containerd ──> shim �
 ```text
 Dockerfile → frontend(dockerfile.v0) → LLB DAG → solver → worker(runc) → snapshotter → exporter
 ```
-
-1. **frontend 解析**：frontend 负责把 Dockerfile 翻译成 LLB——一堆不可变的操作节点。BuildKit 内置了 `dockerfile.v0` 前端，默认直接用它；Dockerfile 顶部写 `# syntax=docker/dockerfile:1` 时才会去拉取这个外部前端镜像（用 `--mount`、heredoc 等新语法时需要）。
+1. **frontend 解析**：frontend 负责把 Dockerfile 翻译成 LLB——一堆不可变的操作节点。
 2. **solver 求值**：按 DAG 推进，互不依赖的阶段**并行**跑。老构建器是一条直线，多阶段构建里两个互不相干的基础镜像也只能排队。
 3. **worker 执行**：每个 exec 节点 = 一个临时 OCI 容器（runc 启动，rootfs 是前面所有只读层叠出来的 overlay）。
 4. **snapshotter 存层**：容器里产生的修改全部落在上层一个临时可写 diff；命令成功结束后，BuildKit 把该层留作新的快照层，销毁容器和临时可写层。diff 打包成 tar blob 这一步偏惰性，往往拖到导出镜像或导出缓存时才真正计算并落进 content store。

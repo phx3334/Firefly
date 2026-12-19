@@ -755,7 +755,7 @@ Cache（Redis/Memcached）：块元数据、bloom filter、查询结果，挡住
 接收 OTLP（兼容 Zipkin/Jaeger 协议），干三件事：校验批量化、打上租户/集群标签、**按 trace_id 做一致性哈希**——集群里所有 Ingester 登记在一个环（ring）上，哈希决定这条 trace 归谁。它是写入分片的唯一决策点，也是**限流第一道闸**（租户级限流在这里挡住突发流量，保护 Ingester）。生产随便加副本。
 
 **Ingester（唯一有状态组件）**
-按 trace_id 接收分片来的 span，**在内存里按 parent_span_id 把零散 span 拼成完整 trace**，攒到时间/大小阈值切成 block 刷到对象存储。没刷盘的"热 trace"还在内存里，Querier 查询时会同时来问它。状态在内存是它唯一的运维敏感点：扩缩容触发环重分片，滚动重启有丢失未刷盘窗口的风险——生产靠多副本冗余兜底。
+按 trace_id 接收分片来的 span，**在内存里按 parent_span_id 把零散 span 拼成完整 trace**，攒到时间/大小阈值切成 block 刷到对象存储。没刷盘的"热 trace"还在内存里，Querier 查询时会同时来问它。状态在内存是它唯一的运维敏感点：扩缩容触发环重分片，滚动重启有丢失未刷盘窗口的风险——生产靠多副本冗余兜底。此外 Ingester 会把未刷盘的数据写一份本地 WAL（预写日志），崩溃或滚动重启后先回放 WAL 恢复内存里的 head block 再继续 flush，缩小丢失窗口；但 WAL 只保"还没刷出去的那一段"，block 刷到对象存储后就会被截断，**不能当长期存储或备份**——长期持久化只有对象存储这一层。反过来 flush 失败时 WAL 会持续增长，磁盘写满同样会拖垮 Ingester，需要监控 WAL 目录占用。
 
 **Metrics generator（旁路，可选）**
 Distributor 双写一份 span 给它（注意是从 distributor 分叉，不是 ingester 转发），按 service/route 聚合出 RED 指标，用 **Prometheus remote write** 协议推给 Prometheus。`span_metrics`、`service_graphs` 等处理器默认关闭，按租户开启。
