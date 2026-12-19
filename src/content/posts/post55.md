@@ -1104,7 +1104,7 @@ WEB_DEPS_KEY=$(catweb/package-lock.json web/Dockerfile | sha256sum | cut -c1-16)
 
 - **Git 仓库与 webhook**：生产上 Git 仓库和 ArgoCD 一般都在内网，不能让公网 Git 直接回调集群。做法是给 ArgoCD server 配内网域名（如 `argocd.internal.example.com`）+ TLS Ingress，Git 仓库 webhook 填 `https://argocd.internal.example.com/api/webhook`，Ingress/防火墙只放行 Git 服务器 IP，并配置 webhook secret 校验；如果 Git 是 SaaS 或跨 VPC，可以通过反向代理/专线把 webhook 转发到内网 ArgoCD，同时保留 `timeout.reconciliation` 轮询兜底。不要用 NodePort + `server.insecure` 暴露 webhook。
 
-- **解决可观测性缺失**：Tekton controller 默认在 `tekton-pipelines` 命名空间暴露 `9090/metrics`，在 `observability/prometheus/manifests/` 加 `PodMonitor` 抓取 controller（`namespaceSelector` 放开 `tekton-pipelines`），`kubectl apply -k` 后到 Prometheus `/targets` 确认 `up=1`；在 Grafana 配面板展示 PipelineRun 构建次数、P95 耗时、失败率（如 controller 的 `pipelinerun_count`、`pipelinerun_duration_seconds` 系列指标），并配置失败/耗时告警；历史 PipelineRun/TaskRun 用 Tekton Pruner 或定时 CronJob 按保留天数清理，避免 etcd 堆积。
+- **解决可观测性缺失**：Tekton controller 默认在 `tekton-pipelines` 命名空间暴露 `9090/metrics`，在 `observability/prometheus/manifests/` 加 `PodMonitor` 抓取 controller（`namespaceSelector` 放开 `tekton-pipelines`），`kubectl apply -k` 后到 Prometheus `/targets` 确认 `up=1`；在 Grafana 配面板展示 PipelineRun 构建次数、P95 耗时、失败率（如 controller 的 `pipelinerun_count`、`pipelinerun_duration_seconds` 系列指标），并配置失败/耗时告警；历史 PipelineRun/TaskRun（大量残留的元数据）用定时 CronJob 按保留天数清理，避免 etcd 堆积。
 
 ### Tekton RBAC
 
@@ -1365,3 +1365,234 @@ spec:
    ```
 5. **变更发现用 webhook + 轮询兜底**：生产上一般配置 Git 仓库 webhook 指向 ArgoCD 的 `/api/webhook`，push 后秒级触发 refresh，并配 secret 校验；同时保留 `timeout.reconciliation`作为轮询兜底，防止 webhook 丢失或 Git 服务无法回调时长期不同步。当前项目因为 Codeup 无法回调内网 ArgoCD，只用轮询也是合理的；如果 Git 服务能访问 ArgoCD 入口（TLS Ingress），再补 webhook。
 6. **可观测性**：当前项目还没有把 ArgoCD 接入 Prometheus，`observability/prometheus/manifests/` 里没有 ArgoCD 的 `ServiceMonitor`/`PodMonitor`；ArgoCD 组件默认暴露的指标端点是 `argocd-application-controller:8082/metrics`、`argocd-server:8083/metrics`、`argocd-repo-server:8084/metrics`、`argocd-applicationset-controller:8080/metrics`。生产上应补对应的 ServiceMonitor/PodMonitor（`namespaceSelector` 放开 `argocd` 命名空间），在 Grafana 配同步状态、`OutOfSync`、同步失败、reconcile 耗时面板，并对持续 `OutOfSync` 或同步失败告警。
+
+## 证书系统
+
+项目里的证书分两套，互不共用：
+
+| 类别 | 签发者 | 用途 | 有效期/续期 |
+|---|---|---|---|
+| 内部自建 CA | cert-manager 自签根 CA `micro-bl-ca` | Harbor、Istio mTLS、MySQL/Redis/Kafka/MinIO 单向 TLS、节点 containerd 信任 Harbor | 根 CA 10 年；叶子/中间 CA 1 年，到期前 30 天自动续期 |
+| 外部证书 | Let's Encrypt（Cloudflare DNS-01） | Istio Gateway 443 的 `*.temporary-demo.xyz` 通配符证书 | 90 天，到期前 30 天自动续期 |
+
+kubeadm 自己生成的 apiserver、etcd、kubelet通信相关的证书不归 cert-manager 管，这里只讨论业务、入口、镜像仓库和中间件用到的证书。
+
+### 内部自建 CA：从 0 到各组件信任
+
+整个内部证书体系只有一条信任链：**一个根 CA（micro-bl-ca）→ 各叶子证书 / Istio 中间 CA → 所有消费方只信任同一个根**。流程按安装顺序如下。
+
+#### 1. 安装 cert-manager，准备自签引导 Issuer
+
+cert-manager 装好后，Ansible 把 `infra/cert-manager/manifests` 里的清单一次性 apply 到集群。因为此时 Istio 还没装，`istio-system` 命名空间还不存在，所以清单里先建好这个命名空间；这样给 Istio 签发的中间 CA 证书（存成 `cacerts` Secret）就能在装 Istio 之前先准备好，等 istiod 启动时直接用它。
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned-bootstrap
+spec:
+  selfSigned: {}    #自签类型，发证书时直接用证书自己的私钥签名，解决了先有鸡还是先有蛋问题；
+```
+
+#### 2. 签发根 CA：micro-bl-ca
+
+根 CA 用上面的自签 Issuer 签一次，之后所有证书都由它派生
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: micro-bl-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: micro-bl-internal-ca
+  secretName: micro-bl-ca
+  duration: 87600h      # 10 年
+  renewBefore: 8760h    # 提前 1 年续期
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages: [cert sign, crl sign, digital signature]     #用途：允许用这张证书的私钥签发其他证书、允许签发证书吊销列表、允许用于数字签名
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: ClusterIssuer
+```
+
+cert-manager 在 `cert-manager` 命名空间生成 Secret `micro-bl-ca`，里面是 `tls.crt`（根证书）、`tls.key`（根私钥）、`ca.crt`。再建一个引用它的 CA Issuer，后面所有证书的 `issuerRef` 都指向它：
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: micro-bl-ca-issuer
+spec:
+  ca:
+    secretName: micro-bl-ca
+```
+
+#### 3. 分发根 CA：internal-ca-distributor
+
+根证书是公开材料，但 K8s 的 Secret/ConfigMap 是命名空间级的，别的命名空间挂不到 `cert-manager` 里的 `micro-bl-ca`。所以有一个每 30 分钟跑一次的 CronJob `internal-ca-distributor`
+
+- 从 `cert-manager` 读 Secret `micro-bl-ca` 的 `ca.crt`；
+- 在 `micro-bl`、`middleware`、`observability` 三个命名空间各创建/更新 ConfigMap `internal-ca`，键是 `ca.crt`；
+- 执行该Cronjob的SA只允许读 `micro-bl-ca`、只允许写这三个命名空间里名为 `internal-ca` 的 ConfigMap。
+
+消费方都挂这个 ConfigMap，下面是部分举例：
+
+| 消费方 | 使用方式 |
+|---|---|
+| `micro-bl` 业务 Pod | 挂到 `/certs/internal-ca.crt`，`APP_*_TLS_CA_FILE` 默认都指向它，连 MySQL/Redis/Kafka/MinIO |
+| `observability` Tempo | 挂到 `/certs/internal-ca.crt`，`SSL_CERT_FILE` 指向它，走 https 连 MinIO |
+| `observability` kafka-exporter | 挂到 `/certs/internal-ca.crt`，`--tls.ca-file` 指向它 |
+| `observability` Prometheus | ServiceMonitor 的 `tlsConfig.ca.configMap` 引用 `internal-ca`（MinIO 抓取用） |
+
+根 CA 10 年才轮换一次；CronJob 每 30 分钟对账一次，换根后下一次循环自动更新 ConfigMap，消费方重启后生效。
+
+#### 4. Harbor：证书怎么和 kubelet、Tekton 对上
+
+Harbor 的证书在 `platform-system` 命名空间，SAN 直接写统一入口 EIP，因为所有客户端都用 `120.55.117.70:30003` 访问它：
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: harbor-tls
+  namespace: platform-system
+spec:
+  secretName: harbor-tls
+  duration: 8760h
+  renewBefore: 720h
+  ipAddresses: [120.55.117.70]
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always        #每次证书续期时 重新生成新的私钥 ，不复用旧私钥
+  usages: [server auth, digital signature, key encipherment]    #server auth作为服务端证书，用于 TLS 服务端身份认证
+  issuerRef:
+    name: micro-bl-ca-issuer
+    kind: ClusterIssuer
+```
+
+cert-manager 根据这个 `Certificate` 在 `platform-system` 命名空间生成 Secret `harbor-tls`，里面包含 `tls.crt`、`tls.key` 和 `ca.crt`（和根 CA 证书里面的ca.crt相同），后续有三处消费：
+
+- **Harbor 自己**：Harbor chart 配置 `expose.tls.secret.secretName: harbor-tls`，Harbor 的 nginx 直接挂载这个 Secret 的 `tls.crt`、`tls.key` 提供 HTTPS；
+- **节点 containerd**：Ansible 从 `harbor-tls` 读取 `ca.crt`，写到所有节点的 `/etc/containerd/certs.d/120.55.117.70:30003/ca.crt` 并重启 containerd；节点上的 containerd/kubelet 拉镜像因此可以拉取harbor的镜像
+- **Tekton 的 BuildKit**：构建镜像的 BuildKit 运行在 TaskRun 的 build step 容器里。
+  - **CA 挂载**：Task 定义 `harbor-ca` 卷，从 `harbor-tls` Secret 只取 `ca.crt` 挂到 `/certs/ca.crt`；
+  - **/tmp/buildkitd.toml**：build step 脚本每次启动时用临时生成，从 `params.image` 截出 registry 地址，写入 `[registry."120.55.117.70:30003"] ca = ["/certs/ca.crt"]`，同时配 `[registry."docker.io"] mirrors` 加速站；再通过 `BUILDKITD_FLAGS="--config /tmp/buildkitd.toml ..."` 传给 `buildctl-daemonless.sh` 拉起的 buildkitd
+  - **config.json**：提前用 `kubectl create secret docker-registry harbor-push` 创建的 Secret，里面是 Harbor robot 的用户认证；Task 把它的 `.dockerconfigjson` 挂到 `/home/user/.docker/config.json`，并设 `DOCKER_CONFIG=/home/user/.docker`，BuildKit 推业务镜像和读写缓存时用它认证 Harbor；
+  - **SSL_CERT_FILE**：Go/OpenSSL 识别的环境变量，指定信任根证书文件路径。脚本执行 `cat /etc/ssl/certs/ca-certificates.crt /certs/ca.crt > /tmp/ca-bundle.crt` 并 `export SSL_CERT_FILE=/tmp/ca-bundle.crt`；
+  - **合并两个 CA 的好处**：既信任 Harbor 内部 CA，又保留系统 CA（避免访问 docker.io 加速站时证书校验失败），两边都能正常走 TLS。
+
+续期时 cert-manager 会更新 `harbor-tls` Secret，但 Harbor Pod 和节点 containerd 不会自动重新加载证书文件，需要滚动重启 Harbor。
+#### 5. Istio：中间 CA 和 cacerts 同步
+不自己分配CA的话，istiod会自己生成一套认证CA，用于网格内的mTLS，这样集群内部有2套CA体系，不好维护。   
+cert-manager 签一张中间 CA，再由 istiod 用它给工作负载签 SVID。这样根 CA 私钥只留在 cert-manager 的 Secret 里，istiod 只拿到中间 CA 私钥；
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: istio-ca
+  namespace: istio-system
+spec:
+  isCA: true
+  commonName: istio-intermediate-ca   #CN,标识证书身份
+  secretName: istio-ca
+  duration: 8760h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages: [cert sign, crl sign, digital signature]
+  issuerRef:
+    name: micro-bl-ca-issuer
+    kind: ClusterIssuer
+```
+
+istiod 读取的不是 `istio-ca`，而是 Istio 约定的Secret，四个键名固定为 `ca-cert.pem`（中间 CA 的证书）、`ca-key.pem`（中间 CA 的私钥）、`root-cert.pem`（根 CA 证书，也就是ca.crt）、`cert-chain.pem`（中间 CA 到根 CA 的证书链）。
+
+之后 istiod 用这张中间 CA 给所有注入 sidecar 的 Pod 和 ingressgateway 签发 SVID（按 Istio 默认 TTL 24h 轮换），通过 SDS 推给 Envoy。`PeerAuthentication` 在 `istio-system` 设了 mesh 级 `STRICT`，所以 `micro-bl` 里注入 sidecar 的业务服务之间（HTTP/gRPC）全部走 mTLS；`middleware` 和 `observability` 没注入 sidecar，不受这条策略约束，它们和业务之间走的是下一节的**应用层单向 TLS**。入口网关 443 用的 `temporary-demo-tls` 是外部证书，和这套内部 CA 无关。
+
+#### 6. 中间件：MySQL / Redis / Kafka / MinIO 单向 TLS
+
+MySQL、Redis、Kafka、MinIO 的证书都由同一个 `ClusterIssuer micro-bl-ca-issuer` 签发，和 Istio 中间 CA 同属一条信任链，客户端只要信任根 CA `ca.crt` 即可。和 Istio 需要转换成 `cacerts` 四个固定文件名类似，对于Kafka/MinIO,这些证书也会按各 chart 的要求做转换/映射后使用，细节不一一赘述。根 CA 通过 `internal-ca` ConfigMap 分发到 `micro-bl`、`middleware`、`observability`，供业务 Pod、exporter 和 Prometheus、tempo使用。
+
+证书 SAN 按“客户端实际连接的主机名”来配：既包含短名和 Service 名（`mysql`、`mysql.middleware`、`mysql.middleware.svc`、`mysql.middleware.svc.cluster.local`），也包含 exporter sidecar 连本机用的 `127.0.0.1`/`localhost`；MinIO 还额外加了统一入口 EIP `120.55.117.70`，供浏览器直链访问。SNI 是客户端握手时按连接主机名发出的，连接短名或完整域名时 SNI 会对应变化，连接 IP 时通常不带 SNI、直接按 IP SAN 校验。
+
+Prometheus 抓取分两类：MySQL、Redis 由 bitnami chart 的 exporter sidecar暴露指标并自动生成 ServiceMonitor；Kafka 同时抓 chart 内置 JMX exporter 和独立的 `kafka-exporter`；MinIO 不用 exporter，直接抓服务端 9000 端口的 `/minio/v2/metrics/cluster`，ServiceMonitor 配 `scheme: https`、`tlsConfig.ca` 引用 `internal-ca`、`serverName: minio.middleware`。Tempo 则通过 S3 兼容接口连 MinIO（`minio.middleware:9000`），用 `tempo-s3` Secret 里的凭据和 `internal-ca` 校验 TLS，把 trace 数据写到 MinIO 的 bucket 里。
+
+### 外部证书：Let's Encrypt 通配符
+
+外部证书只用于域名入口，和内部 CA 完全独立。核心对象是一个 `Certificate`：
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: temporary-demo-wildcard
+  namespace: istio-system
+spec:
+  secretName: temporary-demo-tls
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+  dnsNames:
+    - temporary-demo.xyz
+    - "*.temporary-demo.xyz"
+```
+
+整个签发流程是：
+
+1. `ClusterIssuer letsencrypt-cloudflare` 指向 Let's Encrypt 生产 ACME 目录，ACME 账户私钥保存在 `cert-manager` 命名空间的 `letsencrypt-cloudflare-account` Secret；
+2. cert-manager 看到 `Certificate` 后创建 ACME 订单，通过 Cloudflare DNS-01 solver 调用 Cloudflare API，在 `_acme-challenge.temporary-demo.xyz` 下添加 TXT 验证记录；
+3. Let's Encrypt 查询公网 DNS 看到 TXT 记录后完成验证，签发证书；
+4. cert-manager 删除临时 TXT 记录，把证书写入 `istio-system` 的 `temporary-demo-tls` Secret（`tls.crt`/`tls.key`/`ca.crt`）；
+5. Istio Gateway 的 443 server 配置 `mode: SIMPLE`、`credentialName: temporary-demo-tls`，因为 Gateway 和 Secret 都在 `istio-system`，ingressgateway 直接读取该 Secret 终结 TLS；`hosts` 写 `temporary-demo.xyz` 和 `*.temporary-demo.xyz`，通配符不覆盖顶级域所以 apex 单独列；
+6. 自动续期：Let's Encrypt 证书默认 90 天，cert-manager 在到期前约 30 天自动重新走一遍“加 TXT → 验证 → 删 TXT”，更新 Secret，Gateway 通过 SDS 感知新证书，不需要手工换证书或重启。
+
+Cloudflare API Token 存在 `cert-manager` 命名空间的 Secret `cloudflare-api-token`（键 `api-token`），权限只给 Zone → DNS → Edit、作用域限定 `temporary-demo.xyz`。它只在 DNS-01 验证时被 cert-manager 用来增删 TXT 记录
+
+为什么用 Cloudflare 而不是阿里云 DNS：
+
+- 这个域名的 DNS 和 CDN 本来就托管在 Cloudflare，Cloudflare 是权威 DNS，改 TXT 直接生效；
+- cert-manager 内置了 Cloudflare DNS-01 solver，不需要额外 webhook；阿里云 DNS 通常要额外部署 webhook solver 并配置 RAM AccessKey；
+- Cloudflare 免费套餐就带 CDN 代理，国内阿里云 CDN 涉及 ICP 备案和域名接入流程，课程实验用 Cloudflare 更省事。
+
+**cloudflare如何作为CDN**：
+
+域名 `temporary-demo.xyz` 托管在 Cloudflare，Cloudflare 同时是权威 DNS 和 CDN 边缘代理，靠 DNS 记录的“橙云/灰云”开关区分是否走代理：
+
+```text
+浏览器
+  │ ① DNS 查询 temporary-demo.xyz → 返回 Cloudflare 边缘节点 IP（不是源站 IP）
+  │ ② TLS 握手：用 Cloudflare 边缘证书（浏览器看到的是 Cloudflare 的证书）
+  ▼
+Cloudflare 边缘节点（缓存静态资源、WAF/DDoS、限流）
+  │ ③ 未命中缓存 → 回源
+  ▼
+公网 SLB micro-bl-public:443（TCP 透传）
+  → 6 台节点:30443 → Cilium → istio-ingressgateway
+  → Gateway 用 *.temporary-demo.xyz 通配证书终结 TLS
+  → VirtualService → user / video / interaction / web Service
+```
+- **橙云（Proxied）**：DNS 返回 Cloudflare 边缘 IP，流量先到 Cloudflare 再到源站。站点和 API 的域名走橙云，浏览器与 Cloudflare 之间用 Cloudflare 边缘证书，Cloudflare 回源时校验源站的 Let's Encrypt 通配符证书，所以 SSL/TLS 模式要用 Full (strict)；用 Flexible 的话 Cloudflare 到源站这一段是明文，源站证书也白配了。
+- **回源 IP 放行**：安全组必须放行 Cloudflare 官方 IPv4 段。生产上更进一步：源站 443/30443 只允许 Cloudflare 回源段访问，源站 IP 不暴露，避免绕过 CDN/WAF 直接打源站。
+- **灰云（DNS only）**：DNS 直接返回公网 SLB 的 IP，不经过 Cloudflare 边缘，没有 CDN 缓存和 WAF，浏览器直接和源站 Gateway 校验证书；
+- **媒体不走 CDN**：`media.temporary-demo.xyz` 不开橙云缓存，视频/封面/头像请求直接回源 MinIO。视频文件大、耗回源带宽，Cloudflare 非 Enterprise 套餐不允许缓存视频类内容。
+
+**目前的缓存策略**
+
+仓库里没有配置 Cloudflare Cache Rules，全部按 Cloudflare 默认缓存行为加源站响应头执行：
+
+| 资源 | 是否缓存 | 理由 |
+|---|---|---|
+| `/assets/*.js`、`/assets/*.css`（公共组件等，如视频卡片） | 缓存 | 文件名带内容哈希，nginx 对 `/assets/` 配了 `expires 1y`，Cloudflare 按 `Cache-Control: max-age=31536000`（HTTP 响应头，用来告诉浏览器和 CDN，这个资源可以缓存一年） 缓存在边缘；文件内容一变，CDN自动回源重新缓存|
+| `/favicon.svg`、`/images/avatar-default.jpg` | 缓存 | 来自 `public/` 的静态文件，nginx 没配长 TTL，但 Cloudflare 按默认扩展名规则缓存 |
+| `/index.html`| 不缓存 | Cloudflare 默认不缓存 HTML，nginx 还配了 `expires -1`（`no-cache`），保证发版后立刻拿到新的入口页和新的哈希资源引用 |
+
+- **只缓存匿名可共享的 GET 响应**：热门榜单、公开视频列表这类允许短延迟的只读接口，可以单独加 Cache Rules：只匹配GET,TTL 设短（如 30~60 秒），源站返回 `Cache-Control: public, max-age=30`
+- **收敛缓存 Key**：Cloudflare 默认按完整 URL缓存，例如`https://api.example.com/list?type=hot&utm_source=wechat`、`https://api.example.com/list?type=hot&utm_source=douyin`会被当作2个key,生成2份缓存，但事实上只需要聚合成`https://api.example.com/list?type=hot`。
