@@ -256,8 +256,10 @@ spec:
                └─ 全部 Valid → finalize → 写回 Secret
    ```
 5. **执行域名验证（走哪条由 ClusterIssuer 的 solvers 决定，二选一）**：
-   - **HTTP-01**：ACME 返回一个 token，cert-manager 算出验证值，创建临时 Challenge Pod + 临时 Ingress，暴露路径：`http://域名/.well-known/acme-challenge/<token>`，CA服务器访问这个路径，拿到验证串，校验正确 → 域名验证通过；之后自动清理临时 Pod、Ingress。**限制**：80 端口、公网可访问、不支持通配符
-   - **DNS-01**：ACME 同样下发一个 token，但 cert-manager 不碰任何端口，而是**拿着配好的 DNS 服务商 API 凭据**（对应 ClusterIssuer 里的 dns01 provider 配置）往 `_acme-challenge.域名` 写一条 TXT 记录（内容为 token 校验值）→ 等记录传播到权威 DNS（几十秒到几分钟，Challenge 会卡在 pending 等待）→ CA 向权威 DNS 查询这条 TXT，对得上 → 验证通过 → cert-manager 再调 API 删掉记录。**特点**：不要 80 端口、不要公网可达（纯内网服务也能签）、CA 验证的是"整个域名区域归你管"，所以**通配符 `*.a.com` 只有这一条路**；
+   - **先补一下 token 是什么、从哪来**：ACME 是协议（RFC 8555），cert-manager 按它的规范找 Let's Encrypt 这类 CA 走流程。第 4 步的 Order 提交给 CA 后，CA 会针对每个待验证域名返回一个 challenge，里面的 `token` 是 **CA 现生成的一串随机值**（每个域名每个 challenge 一个，用完即废）。它唯一的作用是**证明响应者确实控制这个域名**
+   - **验证串怎么算**：验证串把随机 token 和下单账户绑在一起；CA 验证时自己按同样公式算一遍，对得上就确认"既是你下的单、又控制这个域名"。HTTP-01 放验证串明文，DNS-01 放验证串的 SHA-256 摘要。
+   - **HTTP-01**：cert-manager 创建临时 Challenge Pod + 临时 Ingress，把上一步算出的验证串暴露在 `http://域名/.well-known/acme-challenge/<token>`（路径末尾用 token 命名，内容是验证串），CA 服务器访问这个路径取回内容，和自己算的比对一致 → 域名验证通过；之后自动清理临时 Pod、Ingress。**限制**：80 端口、公网可访问、不支持通配符
+   - **DNS-01**：同样每个域名一个 token，cert-manager 不碰任何端口，而是**拿着配好的 DNS 服务商 API 凭据**往 `_acme-challenge.域名` 写一条 TXT 记录，内容是验证串的 SHA-256 摘要→ 等记录传播到权威 DNS（几十秒到几分钟，Challenge 会卡在 pending 等待）→ CA 向权威 DNS 查询这条 TXT，自己算一遍对得上 → 验证通过 → cert-manager 再调 API 删掉记录。**特点**：不要 80 端口、不要公网可达（纯内网服务也能签）、CA 验证的是"整个域名区域归你管"，所以**通配符 `*.a.com` 也支持**；
 
    **两条分支的应用场景（怎么选）**：
 
