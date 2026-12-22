@@ -600,7 +600,7 @@ relabel 会把 `__param_target` 复制为 `instance` 标签，方便按目标网
 
 ```text
 # TYPE http_request_duration_seconds histogram
-http_request_duration_seconds_bucket{path="/api",le="0.05"} 12
+http_request_duration_seconds_bucket{path="/api",le="0.05"} 12    
 http_request_duration_seconds_bucket{path="/api",le="0.1"} 45
 http_request_duration_seconds_bucket{path="/api",le="0.25"} 98
 http_request_duration_seconds_bucket{path="/api",le="0.5"} 120
@@ -620,6 +620,23 @@ rate(http_request_duration_seconds_sum[5m]) / rate(http_request_duration_seconds
 
 # P95：先按 le 汇总每个桶的增量，再插值估算分位
 histogram_quantile(0.95, sum by (path, le) (rate(http_request_duration_seconds_bucket[5m])))
+
+可以拆成三步理解：
+
+1.`rate(..._bucket[5m])` ：把累计值变成增量`_bucket` 是只增不减的 Counter，`rate()` 会计算每个桶在最近 5 分钟内的新增量（按秒均摊）。例如 5 分钟内`le="0.25"` 这个桶新增了 98 个请求。
+
+2.`sum by (path, le)` ：按路径和桶边界汇总 同一路径有多个 Pod 时，每个 Pod 都会暴露一套同名桶。`sum by (path, le)` 把各 Pod 的同一个桶加在一起，得到该`path` 的集群级累计分布。这里必须保留`le` 标签，`histogram_quantile` 就是靠它识别桶边界的。
+
+3.`histogram_quantile(0.95, ...)` ：定位分位所在的桶，再在桶内插值 假设汇总后 5 分钟新增量就是前面那组数：`le=0.05` 12、`le=0.1` 45、`le=0.25` 98、`le=0.5` 120、`le=+Inf` 123。
+
+- 总请求数的 95% 位置：`123 × 0.95 = 116.85`
+- 由于`le=0.25` 对应的累计值是 98，仍小于 116.85；而`le=0.5` 对应的累计值是 120，已经覆盖 116.85，因此 P95 落在 (0.25, 0.5] 这个桶里 。
+- 桶内线性插值：
+  - 桶内共有`120 - 98 = 22` 个请求
+  - 需要取到第`116.85 - 98 ≈ 18.85` 个，占桶内`18.85 / 22 ≈ 85.7%`
+  - 估算值 =`0.25 + 0.857 × (0.5 - 0.25) ≈ 0.464s`
+所以结果约为 464ms 。之所以说“插值估算”，是因为 Prometheus 只知道这批请求落在 0.25~0.5s 之间，不知道具体分布，只能假设桶内均匀分布来推算；桶边界越粗，估算误差越大，也就是下文“直方图的坑”讲的问题。
+
 ```
 
 要点：
@@ -762,6 +779,24 @@ histogram := prometheus.NewHistogram(prometheus.HistogramOpts{
 **选型建议**：
 - 需要跨实例聚合、了解分布范围 → **Histogram**
 - 需要精确分位数且不聚合 → **Summary**
+
+### Grafana 面板图形怎么看
+Prometheus 自带的 UI 只有简易的 Graph 和 Table 视图，平时说的监控面板都是 Grafana 接 Prometheus 数据源画的。指标基本都是时间序列，选图形先看想表达什么：
+
+| 想表达 | 面板类型 | 查询方式与注意点 |
+| --- | --- | --- |
+| 随时间变化的趋势（QPS、CPU、P95、错误率） | **Time series 折线图** | Range query（带时间范围），Prometheus 面板最常用的类型 |
+| 单个当前值 / 水位（当前总 QPS、磁盘使用率、证书剩余天数） | **Stat** / **Gauge** / **Bar gauge** | Instant query 取当前值 |
+| 某一时刻按维度对比（各 Pod 的 CPU 排名、各状态码请求数） | **Bar chart** / **Bar gauge** | Instant query + 聚合（`topk`、`sum by`），表达的是对比不是趋势 |
+| Histogram 延迟分布随时间变化 | **Heatmap** | 查按 `le` 汇总的桶增量，Prometheus 数据源 Format 选 `Heatmap` |
+| 明细列表（抓取目标状态、实例列表） | **Table** | Instant query |
+
+Histogram 指标要单独注意：**Grafana 不会因为它叫 Histogram 就自动画成柱状图**。Prometheus 暴露过来的是每个 `le` 一条普通序列，默认 Time series 面板直接查 `_bucket` 只会看到多条一起上涨的累计折线，看不出分布。常用三种画法：
+- 分位趋势 → 折线图：`histogram_quantile(0.95, sum by (le) (rate(..._bucket[5m])))`
+- 分布随时间变化 → Heatmap
+- 某一时刻各桶分布 → Instant query + Bar chart：`sum by (le) (increase(..._bucket[5m]))`，必须先 `increase`/`rate` 取增量，直接查累计值柱子只会越来越高
+
+一句话：**Prometheus 指标默认是折线图，柱状图用于某一时刻按维度对比，Histogram 靠分位折线或热力图来读**。
 
 ### 录制规则（Recording Rules）
 面板每次刷新、告警每次求值，都要把复杂表达式从原始序列重新算一遍，数据量一大查询就会慢。**录制规则让 Prometheus 在后台按固定间隔提前算好表达式，把结果存成一条新的时间序列**，之后面板和告警直接查这个新指标，不再重复计算。代价是结果同样写进 TSDB 占存储，只给高频查询或告警用的重表达式建规则。
