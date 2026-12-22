@@ -20,7 +20,6 @@ lang: '中文'
 
 **OpenTelemetry（OTel）** 是 CNCF 推出的厂商中立标准，统一了三大支柱数据的采集 API、SDK 和协议（OTLP），让应用只需埋点一次，即可导出到任意后端（Jaeger、Prometheus、Loki 等），避免被单一厂商锁定。  
 
-
 ## 部署Loki和grafana
 首先通过Terraform将公有云的虚拟机拉起，构建一个k3s集群（或者使用k8s集群）。  
 Loki 是 Grafana Labs 推出的日志聚合系统，定位类似 Prometheus，但只处理日志；日志采集统一交给 **OTel Collector Agent**（DaemonSet + filelog receiver）；Grafana 负责可视化查询。三者关系：**Collector 采集 → Loki 存储/索引 → Grafana 查询展示**。   
@@ -597,6 +596,37 @@ relabel 会把 `__param_target` 复制为 `instance` 标签，方便按目标网
 | **Histogram** | 数据分布     | 自动分桶（`_bucket` + `le`），可跨实例聚合 | 响应时间             |
 | **Summary**   | 预定义分位数 | 客户端算好分位数，**不可跨实例聚合**       | 单实例精确分位数     |
 
+**Histogram 的三个后缀**：一个 Histogram 指标在 `/metrics` 里会展开成多条时间序列。以接口耗时 `http_request_duration_seconds` 为例（`path` 是业务标签，耗时统一用秒）：
+
+```text
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{path="/api",le="0.05"} 12
+http_request_duration_seconds_bucket{path="/api",le="0.1"} 45
+http_request_duration_seconds_bucket{path="/api",le="0.25"} 98
+http_request_duration_seconds_bucket{path="/api",le="0.5"} 120
+http_request_duration_seconds_bucket{path="/api",le="+Inf"} 123
+http_request_duration_seconds_sum{path="/api"} 21.6
+http_request_duration_seconds_count{path="/api"} 123
+```
+
+- `_bucket`：按 `le`（小于等于，单位秒）分桶的**累计计数**。`le="0.1"` 的 45 表示耗时 ≤0.1s 的请求有 45 个，已经包含 ≤0.05s 的 12 个，桶之间是累加关系；`le="+Inf"` 是兜底桶，值恒等于总请求数。
+- `_sum`：所有请求的耗时之和（秒），`sum / count = 21.6 / 123 ≈ 0.176s` 就是平均耗时。
+- `_count`：请求总数，和 `_sum` 一样不带 `le` 标签。
+
+用这三个后缀算平均耗时和分位数：
+```text
+# 平均耗时：先用 rate 取增量再相除，直接 sum/count 得到的是进程启动以来的累计平均
+rate(http_request_duration_seconds_sum[5m]) / rate(http_request_duration_seconds_count[5m])
+
+# P95：先按 le 汇总每个桶的增量，再插值估算分位
+histogram_quantile(0.95, sum by (path, le) (rate(http_request_duration_seconds_bucket[5m])))
+```
+
+要点：
+- 桶边界由客户端 SDK 预先定义（Go 默认桶为 0.005、0.01、0.025、0.05、0.1、0.25、0.5、1、2.5、5、10 秒），Prometheus 只按这些 `le` 存数，事后改不了；耗时不贴合默认刻度的要自定义桶（见下文「直方图的坑」）。
+- 跨实例聚合必须保留 `le` 标签求和后再算分位：所有 Pod 的桶边界相同，同名桶可以直接相加；Summary 的分位数值是客户端算好的，相加没有意义，所以集群范围的分位数只能用 Histogram。
+- 每个 `le` 取值都会多出一条 series，桶越密存储和查询开销越高。
+
 让 Prometheus 抓到业务指标——部署 **ServiceMonitor**（重点）：
 ```yaml
 apiVersion: monitoring.coreos.com/v1
@@ -720,11 +750,60 @@ histogram_quantile(0.95,
 P95 的执行顺序：取原始分桶数据 → 计算各桶变化速率 → 按桶边界 `le` 聚合 → 用 `histogram_quantile()` 计算 95% 分位。在 Grafana 中可据此创建实时 QPS（Stat 面板）、QPS 趋势（Time series 面板）、总请求数按状态码分组、P95 延迟水位线等面板。
 
 ### 直方图的坑
-**默认桶的缺陷**：当实际响应时间集中在某小区间时（如 100-200ms），默认桶粒度过粗（如 0-250ms 一档），插值法算出的分位数会明显偏离真实值，甚至超出实际值范围。
+**默认桶的缺陷**：以 Go SDK 默认桶为例（0.005、0.01、0.025、0.05、0.1、0.25、0.5、1、2.5、5、10 秒），如果接口耗时集中在 100~200ms，这批请求全落在 `le="0.25"` 这一档（`le="0.1"` 桶装不下它们）。`histogram_quantile` 只能假设桶内均匀分布，在 0.1 和 0.25 之间线性插值，真实值若都集中在 150ms 附近，算出的分位数会明显偏离，极端时甚至超过实际最大耗时。
+**解决办法**：按业务耗时分布自定义桶边界，让关键区间有桶可落：
+```go
+// Go SDK：覆盖 50ms~2s 的常见区间，桶边界越密分位越准（series 也越多）
+histogram := prometheus.NewHistogram(prometheus.HistogramOpts{
+    Name:    "http_request_duration_seconds",
+    Buckets: []float64{0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1, 2},
+})
+```
 **选型建议**：
 - 需要跨实例聚合、了解分布范围 → **Histogram**
 - 需要精确分位数且不聚合 → **Summary**
 
+### 录制规则（Recording Rules）
+面板每次刷新、告警每次求值，都要把复杂表达式从原始序列重新算一遍，数据量一大查询就会慢。**录制规则让 Prometheus 在后台按固定间隔提前算好表达式，把结果存成一条新的时间序列**，之后面板和告警直接查这个新指标，不再重复计算。代价是结果同样写进 TSDB 占存储，只给高频查询或告警用的重表达式建规则。
+
+命名遵循官方约定 `level:metric:operations`：`level` 是聚合维度、`metric` 是原始指标名、`operations` 是运算，如 `job:http_requests:rate5m`、`job:http_error_rate:5m`。冒号保留给录制规则，原生指标名不包含冒号，所以录制规则产物一眼能认出来，也不会和原生指标撞名。
+
+前面 PrometheusRule 里写的 `job:http_error_rate:5m` 就是录制规则，把它和配套的分母规则放一起看：
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: web-recording
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack   # 匹配 Prometheus 的 ruleSelector
+spec:
+  groups:
+  - name: web.recording
+    interval: 30s                    # 该组规则的求值间隔，不写则用全局 evaluation_interval
+    rules:
+    - record: job:http_requests:rate5m
+      expr: sum by (job) (rate(http_requests_total[5m]))
+    - record: job:http_error_rate:5m
+      expr: |
+        sum by (job) (rate(http_requests_total{status=~"5.."}[5m]))
+        / job:http_requests:rate5m   # 直接复用上一条录制规则的产物
+```
+
+生效后查询和告警都直接用新指标名：
+```text
+# Grafana 面板查 QPS，不必每次再套一层 sum(rate(...))
+job:http_requests:rate5m{job="go-app"}
+
+# 告警表达式只剩一行阈值判断
+job:http_error_rate:5m > 0.05
+```
+
+注意：
+- 录制规则产物和其他指标一样存 TSDB、随 retention 过期，别把 `pod`、`path` 这类高基数标签全展开进结果，否则 series 数量会成倍放大。
+- 规则只在求值时刻产生样本点，`interval: 30s` 时外层再用 `[1m]` 算 rate 只有 2 个点可用；查询窗口至少是求值间隔的几倍，或把组 `interval` 调小。
+- 面板和告警引用同一条录制规则能保证两边口径一致；规则求值失败看 `prometheus_rule_evaluation_failures_total`，避免看板一直展示旧值。
 
 ## Tempo
 
@@ -994,21 +1073,7 @@ K8s 上的实际分工（一个服务一个容器，采集必须从业务里拆�
 
 **实战例子**：大促洪峰时如果应用直接 HTTP 上报，CPU 打满的第一个牺牲品就是上报线程——恰好丢掉最需要复盘的数据。采集拆到 DaemonSet / Collector 后，业务再忙，采集组件也照常匀速搬数据。
 
-### 该不该采样：先算三笔账
-压测实证：采样率 1.0 全采时服务 QPS 损耗约 **16%**，采样率 0.1 时几乎无影响——流量再翻几倍，这 16% 就是压垮骆驼的最后一根稻草。经验阈值：**每秒几百条 trace 以上才需要考虑采样**，低于这个量级直接全采，把精力花在给 trace 补有用的 Attribute 上。
-
-采样要付出三笔成本，多数团队只算了第一笔：
-
-| 成本 | 含义 |
-|---|---|
-| 计算成本 | Collector 缓冲 span、评估策略消耗 CPU/内存 |
-| 维护成本 | 策略会随真实流量漂移，没人管就形同虚设 |
-| 漏采成本 | 出事时唯一有用的那条 trace 被概率规则丢掉——最贵的一笔 |
-
-三种**不该采样**的场景：量太小、合规要求全量留存（审计/医疗）、**LLM/Agent 调用**——同样的 prompt 不保证同样的输出，丢掉的推理链无法复现。
-
 ### 头采、尾采、单元采样
-按"什么时候做决定"分三类：
 
 | 类型 | 决策时机 | 优点 | 代价 |
 |---|---|---|---|
