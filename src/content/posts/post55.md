@@ -9,6 +9,7 @@ draft: false
 lang: '中文'
 ---
 
+
 # project-infra
 
 ## 1. CIDR：`0.0.0.0/0`不是生产配置
@@ -1596,3 +1597,390 @@ Cloudflare 边缘节点（缓存静态资源、WAF/DDoS、限流）
 
 - **只缓存匿名可共享的 GET 响应**：热门榜单、公开视频列表这类允许短延迟的只读接口，可以单独加 Cache Rules：只匹配GET,TTL 设短（如 30~60 秒），源站返回 `Cache-Control: public, max-age=30`
 - **收敛缓存 Key**：Cloudflare 默认按完整 URL缓存，例如`https://api.example.com/list?type=hot&utm_source=wechat`、`https://api.example.com/list?type=hot&utm_source=douyin`会被当作2个key,生成2份缓存，但事实上只需要聚合成`https://api.example.com/list?type=hot`。
+
+## 可观测性系统
+
+三条数据流加一条告警流：
+
+```text
+业务的4个进程 ──OTLP gRPC 4317──▶ otel-collector──traces──▶ Tempo ──S3──▶ MinIO(tempo-prod)
+   │                                   │
+   │                                   └──metrics /metrics:8889──▶ Prometheus ──▶ Grafana
+   │
+   └── stdout JSON ──▶ otel-collector-agent(DaemonSet, filelog) ──push──▶ Loki ──▶ Grafana
+
+中间件 exporter / Istio sidecar / cert-manager / K8s 组件 ──ServiceMonitor/PodMonitor 抓取──▶ Prometheus
+Prometheus ──▶ Alertmanager ──▶ dingtalk-webhook ──▶ 钉钉机器人
+```
+
+### 组件分工
+
+| 组件 | 形态 | 职责 | 关键配置 |
+|---|---|---|---|
+| `otel-collector`（Gateway模式） | Deployment，1 副本（`tail_sampling`有状态，不能直接加副本） |接收四个业务进程上传的traces 和 metrics，`spanmetrics`派生 RED 指标,`tail_sampling`进行尾采策略 | `otel/opentelemetry-collector-contrib:0.121.0`镜像；OTLP gRPC 4317 接收上报，traces 拆双管道：metrics 分支不采样派生 RED、sampled 分支尾采后推 Tempo；派生指标经 8889 暴露给 Prometheus 抓取，exemplar 开启（指标点带 trace_id）; |
+| `otel-collector-agent` | DaemonSet（只落 worker节点） | filelog采集节点日志，解析 zap JSON 后推 Loki |将节点本机的目录挂载给容器，作为日志落盘的位置，filelog作为日志采集器，配置日志采集策略；`/var/lib/otelcol/file_storage`存日志采集进度的位点，防止pod重启后无法进行断点续采 |
+| Prometheus | 通过kube-prometheus-stack安装Prometheus的所有组件 | 抓取各种指标、告警规则 | `exemplar-storage` |
+| Alertmanager | kube-prometheus-stack里面包含这个组件 | 告警分组、路由 | 默认 `dingtalk`，告警 1h 重复一次 |
+| `dingtalk-webhook` | Deployment | 把 Alertmanager 载荷转成钉钉格式并加签 | 使用`prometheus-webhook-dingtalk:v2.1.0`这个社区开源镜像 |
+| Tempo | Deployment + Service | 存 trace，S3 后端指向 MinIO | `grafana/tempo:2.6.1`，数据保留14天，暴露HTTP端口3200供grafana查询 |
+| Loki | Deployment + Service | 接收 agent HTTP 推送的日志，按低基数 label（`level`/`container`）建 TSDB 索引，日志正文留在 chunk 里靠全文检索；索引按天切分，chunks + index 全部落 PVC `/var/loki`，超期数据由 compactor 删除 | `grafana/loki:3.3.2`镜像，数据保留14天，暴露HTTP端口3100供grafana查询 |
+| Grafana | Deployment + Service | 统一看板入口，数据源和看板全部 provisioning | `grafana/grafana:11.3.0`镜像 |
+
+### 指标：Prometheus
+
+Prometheus 是“拉”模型，但业务指标不是直接从业务 Pod 拉的，而是先推给 collector、再统一抓 collector：
+
+三个 HTTP 服务和 worker 在进程内用 OTel SDK 埋点，`otelx.Init` 创建 `MeterProvider`，`PeriodicReader` 组件每 10 秒（短于 Prometheus 15 秒抓取间隔）通过 OTLP gRPC 推给 `otel-collector.observability:4317`。collector 的 `prometheus` exporter 在 `:8889` 暴露指标，Prometheus 通过唯一一个业务 `ServiceMonitor`抓这个端口。这样做的好处是抓取目标固定，不随业务副本数变化，也不用给每个业务端口开网络例外；
+
+#### 业务指标分两类
+
+**第一类：trace 派生的 RED 指标（自动，不用业务代码埋点）**
+
+**怎么派生的**：业务 HTTP 请求进来时，Gin 中间件 `otelx.GinMiddleware` 自动创建一个 server span，并写上 `http.method`、`http.route`（路由模板）、`http.status_code` 和耗时；span 通过 OTLP 推给 collector。collector 的 `spanmetrics` connector 逐条扫描这些 span：每看到一条业务 HTTP span 就当成一次请求，累计成 `calls_total`，同时把 span 的耗时记进 `duration_seconds` 直方图。
+
+**进入 collector 后的链路**：
+
+```text
+业务进程 OTLP(4317)
+  → otlp receiver
+  → traces/metrics 管道：memory_limiter（） → filter → spanmetrics connector
+      （filter 只保留 instrumentation_scope.name == "micro-bl/http" 的 span，排除 Istio/Envoy 的 span 防止重复计数）
+  → metrics 管道：otlp + spanmetrics → memory_limiter → batch → prometheus exporter(:8889)
+  → Prometheus 通过 ServiceMonitor 抓 :8889
+```
+
+**具体得到的指标**：
+
+| 指标 | 类型 | 标签 | 用途 |
+|---|---|---|---|
+| `calls_total` | counter | `service_name`、`http_route`、`http_status_code`、`http_method` | QPS、5xx 错误率、接口调用量 |
+| `duration_seconds_bucket`（及 `_count`/`_sum`） | histogram（直方图） | 同上 | P50/P95/P99 延迟 |
+
+**和手动埋点的区别**：
+
+| | trace 派生（spanmetrics） | 手动埋点（`otelx.Meter`） |
+|---|---|---|
+| 怎么来 | collector 从 HTTP span 自动派生，业务代码不写指标 | 业务代码在逻辑分支里 `Add`/`Record` |
+| 反映什么 | 接口层的流量、错误、延迟（RED） | HTTP 状态码看不到的业务结果、异步链路、最终一致性 |
+| 维度 | span 上天然带的 route/status/method | 代码里自己定义的 `result`、`topic`、`column` 等 |
+| 覆盖范围 | 只覆盖有 HTTP 中间件的接口 | 可以覆盖 worker、Kafka、DB 回刷等非 HTTP 路径 |
+| 局限 | 只看 HTTP 状态码；项目业务失败也是 200，5xx 只能反映系统故障 | 要自己埋点、自己保证口径与状态码一致 |
+
+**第二类：业务自定义指标（手动埋点，代码里 `otelx.Meter(...)` 创建）**
+
+这类指标反映的是 **HTTP 状态码看不出来的业务结果和异步链路状态**。项目里业务响应一律 HTTP 200 + 业务码，看不出来业务的具体错误。所以必须用 `result` 标签记录业务语义：
+
+| 指标 | 标签 | 反映什么 |
+|---|---|---|
+| `video_upload_total` | `result=success\|client_error\|server_error` | 上传成功率，区分用户侧错误和服务端故障 |
+| `video_transcode_total` | `result=success\|failed` | worker 异步转码成功率，消费端没有 HTTP 状态码，只能靠它 |
+| `auth_login_total` | `result=success\|client_error\|server_error` | 登录成功情况，失败原因多（账号不存在、密码错、DB 故障） |
+| `kafka_publish_total` | `topic`、`result=published\|deferred` | Kafka 发布情况，`deferred` 表示 MQ 抖动走了本地缓冲 |
+
+**指标名后缀怎么统一（不走collector的指标，其后缀由各自的exporter维护）**：业务代码和 OTel 侧只写**裸名**（如 `video_upload`、`duration`、`counter_flush_lag_seconds`），不手写 `_total`、`_seconds`、`_bucket` 这些后缀；由 collector 的 `prometheus` exporter 开启 `add_metric_suffixes: true` 统一转换，避免不同服务各写各的后缀导致指标名对不上。
+
+| 后缀 | 含义 | 例子 |
+|---|---|---|
+| `_total` | counter（单调递增的累计计数） | `video_upload` → `video_upload_total`、`calls` → `calls_total`；名字已带 `_total` 不会重复加 |
+| `_seconds` / `_bytes` | 单位后缀，已有同名单位会去重 | `duration`（unit=s）→ `duration_seconds`；`counter_flush_lag_seconds` 保持原样 |
+| `_bucket` | histogram 的桶计数，带 `le` 标签 | `duration_seconds_bucket{le="0.1"}` |
+| `_sum` | histogram 所有观测值之和 | `duration_seconds_sum` |
+| `_count` | histogram 观测次数 | `duration_seconds_count` |
+| 无后缀 | Gauge类型或者recording rule 指标 | `slo:upload:ratio1h`（recording rule 用冒号命名风格） |
+
+#### 中间件、网格、集群指标
+
+这些不走 collector 推送，都是 Prometheus 通过 ServiceMonitor/PodMonitor 直接拉 `/metrics`：
+
+**中间件**（middleware 命名空间）：
+
+这些在前面认证系统已有简单介绍，不再赘述。
+
+**网格**
+
+业务 Pod 注入 sidecar 后，入站和出站的网络流量都会经过 Envoy 代理（由 iptables 重定向）。Envoy 处理每个 HTTP/gRPC 请求时，内置的`istio_stats` filter 会自动记录：请求数、响应码、gRPC 状态码、请求耗时等；此外需要显式`enablePrometheusMerge: false`，这个含义就是不要让Envovy暴露的指标和业务pod里面暴露的/metrics指标合并到一个端口输出了，因为业务指标是走otel-collector。
+
+- `podmonitor-istio.yaml` 用 PodMonitor 抓每个注入 sidecar 的业务 Pod（标签 `security.istio.io/tlsMode: istio`），端口 `http-envoy-prom`（容器里的 Envoy 暴露的端口）、路径 `/stats/prometheus`（Envoy 导出 Prometheus 格式统计指标的接口）；
+- ingressgateway 单独一个 PodMonitor（入口 QPS 和限流 429 指标）；
+- prometheus抓取`/stats/prometheus`时，指标都要通过 `metricRelabelings` 过滤，只保留 `istio_requests_total`（按 reporter/source/destination/response_code这些标签统计服务间请求量和 gRPC 状态码错误率） 和 `istio_request_duration_milliseconds_bucket`（服务间调用延迟）两条，其余几百条 Envoy stats 丢掉省存储。
+
+**集群**：
+kube-prometheus-stack 自带抓取：node-exporter（节点 CPU/内存/磁盘/网络）、kubelet + cAdvisor（Pod/容器 CPU、内存、重启、探针）、kube-state-metrics（Deployment/StatefulSet/Pod 的期望副本 vs 就绪副本、状态、重启次数）、apiserver/etcd/CoreDNS 等控制面指标；
+
+#### 告警
+
+**① 用 PrometheusRule 定义告警表达式**
+
+PrometheusRule 是 Operator 的 CRD，里面按 `groups` 组织规则，每条告警写 `expr`（触发条件）、`for`（持续多久才真正告警）、`labels`（严重级别等）和 `annotations`（通知内容）。以项目里的 5xx 告警为例：
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: micro-bl-slo
+  namespace: observability
+spec:
+  groups:
+    - name: slo-alerting
+      interval: 1m                 # 这个规则组每 1 分钟评估一次
+      rules:
+        - alert: Process5xxDetected
+          expr: |
+            sum by (service_name) (increase(calls_total{http_status_code=~"5.."}[10m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.service_name }} 进程出现 5xx（panic/框架级故障）"
+            description: "业务失败走 200 + 业务码，5xx 只可能是 panic 或框架级故障，每一条都是代码缺陷。"
+```
+
+**② Prometheus 持续求值，告警在三种状态间流转**
+
+Prometheus 按全局 `evaluationInterval` 和规则组自己的 `interval` 周期执行 `expr`：
+
+```yaml
+# kube-prometheus-stack values（values.yaml）
+prometheus:
+  prometheusSpec:
+    evaluationInterval: 15s
+```
+
+状态流转：
+
+```text
+inactive（条件不满足）
+  → pending（expr 开始为真，但还没持续够 for 时长）
+  → firing（持续为真超过 for，比如上面的 5m）
+```
+
+`for` 的作用是过滤瞬时抖动：刚满足条件时只进 pending，持续够久才 firing；条件消失则回到 inactive。
+
+**③ firing 的告警由 Prometheus 推给 Alertmanager**
+
+Prometheus 自己不会发通知，而是把 firing 告警通过 HTTP POST 发给 Alertmanager。Prometheus 配置里的 `alerting.alertmanagers` 指定 Alertmanager 地址，这部分由 prometheus-operator 根据 Alertmanager 资源自动生成，不需要手写：
+
+```yaml
+# Prometheus 配置里的 alerting 段（由 prometheus-operator 自动生成，示意）
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - prometheus-kube-prometheus-alertmanager.observability.svc.cluster.local:9093
+```
+
+**④ Alertmanager 分组、路由、抑制后经 receiver 发出通知**
+
+Alertmanager 收到告警后不做规则求值，只负责去重、分组、路由、通知。
+
+```yaml
+alertmanager:
+  enabled: true
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: "dingtalk"                  # 根路由：默认都发 dingtalk
+      group_by: [alertname, service_name]   # 同告警名 + 同服务的合并成一条
+      group_wait: 30s                       # 等 30s 把同组告警攒一起
+      group_interval: 5m                    # 同组新告警至少隔 5m 再发
+      repeat_interval: 4h                   # 未恢复时每 4h 重复提醒
+      routes:
+        - matchers:
+            - severity=critical
+          receiver: "dingtalk"
+          repeat_interval: 1h               # critical 覆盖为每 1h 重复
+    receivers:
+      - name: "null"                        # 临时停发外部的开关
+      - name: "dingtalk"
+        webhook_configs:
+          - url: "http://dingtalk-webhook.observability.svc.cluster.local:8060/dingtalk/alertmanager/send"
+            send_resolved: true             # 恢复时也发恢复通知
+```
+
+#### SLO
+
+先分清三个概念：
+
+| 概念 | 是什么 | 例子 |
+|---|---|---|
+| **SLI**（Service Level Indicator，服务水平指标） | 用来衡量服务质量的**具体指标/计算公式**，是可测量的数值 | 上传成功率 = `success / (success + server_error)`；接口 P99 延迟；5xx 错误率 |
+| **SLO**（Service Level Objective，服务水平目标） | 给 SLI 设定的**内部目标**，通常带时间窗口 | 1 小时内上传成功率 ≥ 99%；1 小时内进程可用性 ≥ 99.5%；P99 < 10s |
+| **SLA**（Service Level Agreement，服务水平协议） | 对客户的**商业合同/承诺**，包含未达标的赔偿或惩罚条款 | 月度可用性 ≥ 99.9%，低于 99.9% 按比例赔付 |
+
+关系：**SLI 是度量，SLO 是内部目标，SLA 是对外承诺**。通常内部 SLO 要比对外 SLA 更严格，留出缓冲（比如 SLO 99.9%、SLA 99.5%），这样在违反 SLA 之前内部已经先告警并处理了。
+
+项目里的四条 SLO（定义在 `prometheusrule-slo.yaml`）：
+
+| SLO | 目标 | 窗口 | SLI 口径 | 告警方式 |
+|---|---|---|---|---|
+| 进程可用性（5xx/panic） | 99.5% | 1h | `1 - 5xx率`，按 `service_name` 分组 | 阈值告警 |
+| 上传成功率 | 99% | 1h | `success / (success + server_error)`，排除 `client_error` | 燃烧率告警 |
+| 转码成功率 | 95% | 1h | `success / (success + failed)` | 阈值告警 |
+| 计数新鲜度 | P99 < 10s | 5m 滑窗 | `histogram_quantile(0.99, ...)` | 阈值告警 |
+
+**Recording rule 先算好 SLI**：
+
+```yaml
+# prometheusrule-slo.yaml（节选）
+- record: slo:upload:ratio5m
+  expr: |
+    (
+      sum(rate(video_upload_total{result="success"}[5m]))
+      or (sum(rate(video_upload_total{result=~"success|server_error"}[5m])) * 0)
+    )
+    /
+    (sum(rate(video_upload_total{result=~"success|server_error"}[5m])) > 0)
+
+- record: slo:upload:ratio1h
+  expr: avg_over_time(slo:upload:ratio5m[1h])
+```
+
+这样 5 分钟成功率、1 小时达成率都存成指标，看板和告警直接引用，不用每次重复算。
+
+**燃烧率（Burn Rate）**：`实际错误率 / 允许错误率`，其中 `允许错误率 = 1 - SLO`。上传 SLO 99% → 允许错误率 0.01；当前错误率 0.02 时燃烧率为 2，表示按这个速度 1 小时的错误预算半小时就会烧完。项目只对上传这条连续请求型核心链路用燃烧率。生产上标准做法是**多窗口多燃烧率（Multiwindow, Multi-burn-rate）**：短窗口负责快速发现，长窗口确认持续性，避免单窗口抖动误报：
+
+```yaml
+# 快烧：5m 和 1h 都 > 14.4 倍 → 1 小时烧掉 30 天预算的 2%，立即通知
+- alert: SLOUploadBudgetFastBurn
+  expr: |
+    (1 - avg_over_time(slo:upload:ratio5m[5m])) / 0.01 > 14.4
+    and
+    (1 - avg_over_time(slo:upload:ratio5m[1h])) / 0.01 > 14.4
+  for: 2m
+  labels:
+    severity: critical
+
+# 中烧：30m 和 6h 都 > 6 倍 → 6 小时烧掉 5% 预算，warning
+- alert: SLOUploadBudgetMediumBurn
+  expr: |
+    (1 - avg_over_time(slo:upload:ratio5m[30m])) / 0.01 > 6
+    and
+    (1 - avg_over_time(slo:upload:ratio5m[6h])) / 0.01 > 6
+  for: 15m
+  labels:
+    severity: warning
+
+# 慢烧：6h 和 3d 都 > 1 倍 → 3 天烧掉 10% 预算，warning
+- alert: SLOUploadBudgetSlowBurn
+  expr: |
+    (1 - avg_over_time(slo:upload:ratio5m[6h])) / 0.01 > 1
+    and
+    (1 - avg_over_time(slo:upload:ratio5m[3d])) / 0.01 > 1
+  for: 1h
+  labels:
+    severity: warning
+```
+
+#### 生产改进
+
+- **collector 是单点**：所有业务指标都汇到一个单副本 collector，它挂了或重启期间业务指标整体断流；`tail_sampling` 有状态，又不能简单加副本，等于把监控链路的可用性绑在一个 Pod 上。
+- **collector 容易成为瓶颈**：所有服务的指标、traces、spanmetrics 派生都挤在一个进程里，标签基数一高内存/CPU 压力就上来；容器限制和 `memory_limiter` 只能防 OOM，不能解决容量问题。
+
+生产上的改进策略：
+
+1. **collector 高可用与分层**：
+
+   当前单副本 collector 同时做接收、尾采、指标派生三件事，不能简单加 replicas：`tail_sampling` 要求同一 `trace_id` 的 span 落到同一实例才能做完整决策；`spanmetrics` 的聚合值在实例内存里，多副本各自持有一份部分数据，只抓一个副本会丢数据。按“无状态接收层 + 有状态尾采层 + 独立指标层”拆开：
+
+   ```text
+   业务 OTLP(4317/4318)
+     → Service → 无状态接收层（N 副本，可 HPA）
+         ├─ traces → loadbalancing exporter（routing_key: traceID）→ 尾采层（headless Service，M 副本）
+         │            tail_sampling → batch → Tempo
+         └─ metrics → 独立指标 collector（K 副本）
+                       memory_limiter → batch → prometheus exporter(:8889)
+   ```
+
+   - **无状态接收层**：只做 OTLP 接收、限流、按信号分流，不缓存 trace、不维护聚合状态，可以多副本 + HPA；前面挂普通 Service，业务发到哪个副本都行。
+   - **尾采层按 traceID 路由**：接收层的 `loadbalancing` exporter 用 `routing_key: traceID` 对 trace_id 做哈希，把同一 trace 的 span 固定发到同一个尾采 Pod；尾采层用 headless Service（`clusterIP: None`）让 DNS 返回所有 Pod IP：
+
+     ```yaml
+     exporters:
+       loadbalancing:
+         routing_key: traceID
+         protocol:
+           otlp:
+             timeout: 1s
+             tls:
+               insecure: true
+         resolver:
+           dns:
+             hostname: otel-collector-tail-headless.observability.svc.cluster.local
+     ```
+
+     不按 traceID 路由的话，普通 Service 随机转发会把同一 trace 的 span 打散到多个副本，`tail_sampling` 各自只看到半条链路，决策不完整。
+   - **metrics 管道拆开独立扩容**：traces 受 `decision_wait` 内存限制，metrics 不需要 trace 亲和，只做接收 → 限流 → 批处理 → `:8889` 暴露，可以单独部署成指标 collector，按指标量独立扩副本/HPA。
+   - **Prometheus 用 `PodMonitor` 抓每个 Pod 的 `:8889`**：多副本时每个 Pod 各有一份累计值，要保证每个 Pod 都是独立抓取目标；`PodMonitor` 按标签选中所有指标 collector Pod，避免只抓到其中一个副本导致数据不完整或数值跳动。查询时在 PromQL 里按维度聚合，如 `sum by (service_name, http_route, http_status_code, http_method) (rate(calls_total[5m]))`，直方图用 `histogram_quantile(0.95, sum by (le, http_route) (rate(duration_seconds_bucket[5m])))`；Pod 重启导致的 counter 归零由 `rate()` 处理。
+2. **Prometheus 自身高可用**：多副本 + 数据放到另外的后端长期存储（比如对象存储），本地只留短期数据
+3. **监控链路自身**：监控系统挂了时业务告警会跟着“变安静”，所以链路本身也要被监控和加固：
+   - **断流告警**：保留项目已有的 `MetricsAbsent`（`absent_over_time(calls_total[5m]) == 1`，critical最高告警等级），`absent_over_time`用来判断某个指标在指定时间窗口内是否完全没有样本;指标消失 5 分钟即告警；
+   - **collector 自身指标**：collector 在 `:8889` 除了业务指标还会暴露自身运行指标。项目已有 `servicemonitor-collector.yaml` 抓这个端口，生产上应基于这些指标做看板/告警：是否开始拒绝数据、导出到 Tempo/Loki 是否失败、队列是否积压、是否频繁 OOM 重启。还可以加一条告警规则`expr`：`up==0`，`up` 是 Prometheus 为每个抓取目标自动生成的内置指标，抓取成功为 1、失败为 0；`up == 0` （collector Pod 挂了、端口不通、ServiceMonitor 配置错误或被网络策略拦截）不指定目标时，会匹配 所有抓取目标。它和 `MetricsAbsent` 互补：`up == 0` 是“抓不到目标”，`MetricsAbsent` 是“抓到了但 `calls_total` 没数据”。
+   - **`sending_queue` 与重试**：给 collector 的 exporter 开启内存队列和失败重试，下游 Tempo/Loki 短时不可用时先缓冲重试而不是直接丢数据，例如：
+
+### Trace：Tempo
+
+**collector 处理**：gateway 接收 OTLP 后分两条 traces 管道：
+
+```yaml
+# observability/otel-collector/base/config.yaml（节选）
+traces/metrics:            # 先派生 RED 指标，不带尾采
+  receivers: [otlp]
+  processors: [memory_limiter, filter/only-app-spans]
+  exporters: [spanmetrics]
+
+traces/sampled:            # 再决定哪些 trace 存 Tempo
+  receivers: [otlp]
+  processors: [memory_limiter, tail_sampling, batch]
+  exporters: [otlp/tempo]
+```
+
+**尾采保留哪些 trace**：`tail_sampling` 配了四条策略，满足任一即保留：
+
+- `errors`：span 的 status 为 ERROR（服务端故障：panic/框架级 5xx、上传/登录的 `server_error`、转码失败等被标 Error 的链路）必留；
+- `business-failure`：span 属性 `transcode.result=failed`
+- `slow`：耗时超过 2s 的慢链路必留；
+- `healthy`：其余健康快链路按 `TAIL_SAMPLE_PERCENT`概率保留。
+
+`decision_wait: 10s` 表示 span 进入后等 10 秒，等待同一trace的span全部上报完成，超时不等待剩余span了，此外即便提前收集完，也要等待10s结束才进行下一步。
+
+#### Tempo存储策略
+
+Tempo 用单进程模式（`target: all`，Deployment 1 副本、`Recreate` 策略），一个进程同时承担 distributor / ingester / querier / compactor：
+
+- **入口**：4317 OTLP gRPC 接收 collector 的 `otlp/tempo` exporter 推送，4318 OTLP HTTP 预留未用，9095 是组件间内部 gRPC；3200 HTTP API 给 Grafana 查询和 `/ready` 探针。
+- **本地只放 WAL**：PVC `tempo-wal`（1Gi）挂到 `/var/tempo`，ingester 收到 span 先追加写 WAL `/var/tempo/wal`，进程崩溃也不丢还没 flush 的数据；flush 成 block 上传 MinIO 后，WAL 对应段落才清理。主体数据不在本地盘，所以 1Gi 够用。
+- **MinIO 存储配置**（S3 兼容接口）：
+  - 桶：用 `tempo-prod`（MinIO chart 的 `defaultBuckets` 提前创建，base 默认 `tempo`）；
+  - endpoint：`minio.middleware:9000`（跨命名空间写全名），`region: us-east-1`（AWS SDK 要求非空，MinIO 不校验），`forcepathstyle: true`（默认是虚拟主机模式，S3访问格式为https://bucket.minio.middleware:9000/，内网没用关于这个的域名解析，直接报错。目前采取的策略的访问模式是https://minio.middleware:9000/bucket/。域名固定是 MinIO 的服务域名，内网 DNS 能正常解析。）；
+  - 凭据：Secret `tempo-s3` 的 `accessKey`/`secretKey` 通过环境变量 `TEMPO_S3_ACCESS_KEY`/`TEMPO_S3_SECRET_KEY` 注入。目前ak的值就是MinIO账户，sk的值就是对应账户密码。
+  - TLS：MinIO 开了单向 TLS，`insecure: false` 表示走 https 并校验服务端证书；容器把 `internal-ca` ConfigMap 的 `ca.crt` 挂到 `/certs/internal-ca.crt`，并设 `SSL_CERT_FILE=/certs/internal-ca.crt`，让 Go 默认证书池信任 cert-manager 内部 CA 签发的 `minio-tls`。
+- **保留期**：compactor 的 `block_retention`设为 `336h`（14 天），按整块删除 MinIO 里的过期 block；如果 compactor 没正常运行，过期 block 不会被回收，MinIO 容量会一直涨。
+- **资源**：requests 500m/512Mi、limits 2C/2Gi；不挂 SA token，只做 OTLP 接收和 S3 读写。
+
+#### 采样改进
+
+当前是“头采 + 尾采”叠加，存在几个问题：
+
+- **头采把大部分错误链路挡在门外**：入口 ingressgateway 的 `traceSampling: 30`（istio里面链路追踪的头采配置）、业务 SDK 的 `ParentBased(TraceIDRatioBased(0.3))`，头采策略只有 30% 的请求会生成/继续 trace；剩下 70% 的 5xx、慢请求、转码失败根本到不了 collector，尾采的 errors/slow/business-failure 规则再准也捞不到。健康链路最终保留率只有 `30% × 10% ≈ 3%`，Tempo 里数据很稀。
+- **异步长链采集不到**：转码是分钟级异步链路，`decision_wait: 10s` 只能等同步段，worker转码时需要的时间较长，此时尾采决策早已做出，例如上传链路的根span已经上报，但是转码的span还没上报，超过10s后，尾采策略按照健康链路保留10%的策略，可能就把上传链路丢弃了，哪怕后面转码失败也采集不到了。
+- **两层采样规则割裂**：Istio 代理层和业务 SDK各配一套头采比例，现在只是碰巧都写 30，靠 `ParentBased` 对齐；任意一边改了另一边不会跟着变，实际保留率就漂移。
+
+这里说的 `ParentBased` 是 OTel SDK 的采样器包装：**有父 span 就沿用父 span 的 sampled 决定，只有根 span 才用自己的概率策略**。
+
+```text
+ingressgateway(Envoy) 创建根 span，按 Istio traceSampling=30% 决定 sampled
+  → 通过 traceparent 头把 sampled 标志传给下游
+  → 业务服务 SDK 的 ParentBased：父 sampled=1 就采，=0 就丢
+  → gRPC / Kafka 消息头继续传 traceparent，worker 也跟随同一决定
+```
+
+所以“对齐”不是两处配置同步，而是**上游一旦决定、下游跟随**；业务 SDK 的 0.3 只对它自己创建的根 span 生效（比如没有父 span 的定时任务或直连调用），对经过 Envoy 的入站流量并不起作用。
+
+改进方向：
+
+1. **把采样决策收敛到尾采（头采统一 100%）**：入口和业务侧头采都开到 100%，让所有 trace 先到 collector，由尾采统一决定存不存——错误/慢/业务失败必留，健康链路按 10% 保留。这样 5xx 和转码失败不会再被头采漏掉。需要同步评估 collector 的 CPU/内存和 `memory_limiter`
+
+2. **异步长链单独处理**：上传链路的根 span 和 worker span 都打上 `keep.trace=true` 属性，尾采加一条 `string_attribute` 策略，只要上报的span命中`keep.trace=true` 就直接保留。
+
+3. **消除两层配置割裂**：统一只保留一个“头采来源”——要么 Istio 和业务 SDK 都设为 100%，要么全部 `ParentBased(AlwaysSample)` 把决策交给尾采；不要两边各写一个比例。worker 这种不经 Envoy 的路径也要单独确认采样策略，避免漏采。
