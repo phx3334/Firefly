@@ -1984,3 +1984,94 @@ ingressgateway(Envoy) 创建根 span，按 Istio traceSampling=30% 决定 sample
 2. **异步长链单独处理**：上传链路的根 span 和 worker span 都打上 `keep.trace=true` 属性，尾采加一条 `string_attribute` 策略，只要上报的span命中`keep.trace=true` 就直接保留。
 
 3. **消除两层配置割裂**：统一只保留一个“头采来源”——要么 Istio 和业务 SDK 都设为 100%，要么全部 `ParentBased(AlwaysSample)` 把决策交给尾采；不要两边各写一个比例。worker 这种不经 Envoy 的路径也要单独确认采样策略，避免漏采。
+
+### 日志：Loki
+
+**日志产生**：业务四个进程把 zap JSON 打到 stdout，不做主动上报。`trace_id`/`span_id` 不是全局自动带的，取决于打日志时有没有通过 `otelx.Logger(logger, ctx)` 从请求上下文里取 span 信息：
+
+- **带 `trace_id`/`span_id` 的日志**：HTTP 访问日志（`httpx.GinLogger` 里 `otelx.Logger(logger, c.Request.Context())`，记录 status/method/path/query/ip/cost/user-agent/error-message，并附带 `trace_id`、`span_id`）、panic 恢复日志（`GinRecovery`）、以及业务 handler 中显式用 `otelx.Logger(logger, ctx)` 打印的日志；worker 从 Kafka 消息头续接 trace 上下文后，如果用带 ctx 的 logger 打日志也会带上。
+- **不带 `trace_id`/`span_id` 的日志**：直接用注入的 `logger.Info(...)` / `zap.L()` 打印的日志、进程启动/关闭日志、后台 goroutine 或定时任务里没有请求 `ctx` 的日志
+
+**采集**：`otel-collector-agent` 以 DaemonSet 跑在每个 worker 上，只读挂载宿主机 `/var/log/pods`，以最小特权 root 运行（节点上的容器日志文件是 kubelet 写的，权限通常是0640，所以agent设置为`runAsUser: 0`，但 capabilities 全删、根文件系统只读、禁止提权），配置：
+
+```yaml
+# observability/otel-collector/base/config-agent.yaml（节选）
+receivers:
+  filelog:
+    include: [/var/log/pods/*/*/*.log]
+    exclude: [/var/log/pods/*_otel-collector*_*/*/*.log]  # 不采自己，防放大回路
+    start_at: end
+    include_file_path: true
+    storage: file_storage
+    operators:
+      - type: container       # 解析 CRI 行，提取 pod/ns/container 元数据
+      - type: json_parser     # zap JSON 解析成日志属性
+        parse_from: body
+        parse_to: attributes
+      - type: move            # k8s.container.name → container（Loki label 不允许点号）
+        from: resource["k8s.container.name"]
+        to: attributes.container
+```
+
+`file_storage` 的位点存在 hostPath `/var/lib/otelcol`，重启后不会重复回灌历史日志。`attributes/labels` 只把 `level`、`container` 两个低基数属性显式升格成 Loki label；`trace_id`、`user_id`、`video_id` 这类高基数字段留在日志正文里靠全文检索，升成 label 会把 Loki 索引打爆。最后 `loki` exporter push 到 `http://loki:3100/loki/api/v1/push`。
+
+**Loki 存储策略**：单片模式（Deployment 1 副本、`Recreate` 策略），chunks 和 TSDB v13 索引都落在本地文件系统 PVC `loki-data`（3Gi，挂 `/var/loki`），索引按天切分；通过 `LOKI_RETENTION=336h` 保留 14 天，由 compactor 的 `retention_enabled: true` 按保留期清理过期数据，并限制写入速率（`ingestion_rate_mb: 16`、`burst: 32`）防止日志洪峰打挂单实例。
+
+### Grafana：三个数据源怎么串起来
+
+**数据源 provisioning**：Grafana 启动时从 `/etc/grafana/provisioning/datasources/datasources.yaml`（ConfigMap 挂载）自动创建三个数据源，**uid 固定**为 `prometheus`、`tempo`、`loki`，看板和互跳配置都靠 uid 引用：
+
+| 数据源 | uid | 地址 | 作用 |
+|---|---|---|---|
+| Prometheus | `prometheus` | `http://prometheus-kube-prometheus-prometheus:9090` | 指标查询 |
+| Tempo | `tempo` | `http://tempo:3200` | trace 查询 |
+| Loki | `loki` | `http://loki:3100` | 日志查询 |
+
+`access: proxy` 表示查询由 Grafana 后端代理到数据源，浏览器不直连它们。看板则通过 `dashboards.yaml` 的 file provider 每 30 秒扫描 `/var/lib/grafana/dashboards` 自动加载，面板里指定 `datasource: {type: prometheus, uid: prometheus}`。
+
+**三库之间怎么跳**：核心是同一个 `trace_id` 在三处都有——日志正文里的 `trace_id`、Prometheus exemplar 上的 `trace_id`、Tempo 里的 traceID，Grafana 通过数据源配置把它们串起来。
+
+1. **Loki → Tempo（日志跳 trace）**：Loki 数据源配 `derivedFields`，用正则从日志正文提取 `trace_id`，生成可点击的 `TraceID` 链接指向 Tempo：
+
+   ```yaml
+   # datasources.yaml（Loki 数据源节选）
+   jsonData:
+     derivedFields:
+       - datasourceUid: tempo
+         matcherRegex: '"trace_id":"([a-f0-9]+)"'
+         name: TraceID
+         url: "$${__value.raw}"
+   ```
+
+   日志行带 `trace_id`（如访问日志）就会显示 `TraceID` 按钮，点一下打开 Tempo 里对应 trace；没有 `trace_id` 的日志不显示跳转。
+
+2. **Tempo → Loki（trace 跳日志）**：Tempo 数据源配 `tracesToLogsV2`，在 trace 详情里点“Logs for this span”会按 `trace_id` 去 Loki 查该链路的日志：
+
+   ```yaml
+   # datasources.yaml（Tempo 数据源节选）
+   jsonData:
+     tracesToLogsV2:
+       datasourceUid: loki
+       filterByTraceID: true
+       filterBySpanID: false
+   ```
+
+3. **Tempo → Prometheus（trace 跳指标 / 服务地图）**：Tempo 数据源配 `tracesToMetrics`、`serviceMap`、`nodeGraph`，在 trace 里可以从 span 跳到同一服务的指标，或看基于指标生成的服务拓扑：
+
+   ```yaml
+   # datasources.yaml（Tempo 数据源节选）
+   jsonData:
+     tracesToMetrics:
+       datasourceUid: prometheus
+     serviceMap:
+       datasourceUid: prometheus
+     nodeGraph:
+       enabled: true
+   ```
+
+4. **Prometheus → Tempo（指标点跳 trace）**：靠 exemplar 实现，需要三处配合：
+   - collector 的 `spanmetrics` 开启 `exemplars.enabled: true`，派生 `calls_total`/`duration_seconds` 时把 span 的 `trace_id` 附在数据点上；
+   - Prometheus 开启 `enableFeatures: [exemplar-storage]`，否则 exemplar 被丢弃；此外，exemplar 存储在pod的内存中，重启后会丢失，如果数据量比较大的话，可以存储到对象存储里面。
+   - Grafana 查询 Prometheus 指标时在面板/查询选项里显示 exemplar，点数据点上的 exemplar 标记即可拿到 `trace_id` 跳 Tempo（数据源里可通过 `exemplarTraceIdDestinations` 把 trace_id 映射到 `uid: tempo` 实现点击直达）。
+
+**整条排查链路**：Grafana 指标面板发现 5xx 或延迟异常 → 点 exemplar 跳到 Tempo 看具体 trace → 在 trace 里按 trace_id 跳到 Loki 看该请求的日志；反过来也可以从 Loki 日志里的 `TraceID` 跳到 Tempo，再看对应的指标。三个数据源各存各的（Prometheus 指标、Tempo trace、Loki 日志），不做数据复制，完全靠 `trace_id` + 固定 uid 的互跳配置关联。
