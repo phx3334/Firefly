@@ -9,9 +9,6 @@ draft: false
 lang: '中文'
 ---
 
-
-# micro-bl 业务代码
-
 ## 1. 业务代码全貌
 
 ### 1.1 进程与端口
@@ -207,8 +204,6 @@ LoadConfig（默认 feed_video）→ zap → OTel → Gorm
 
 worker 的 `/ready` 只查 MySQL：Kafka 消费是否推进交给 lag 告警，不交给探针。
 
----
-
 ## 2. 服务间通信
 
 ### 2.1 gRPC
@@ -273,8 +268,6 @@ logger.Error("kafka message handler failed, committing to avoid stuck partition"
 
 worker 用同一镜像，通过 `APP_WORKER_MODE=counters|transcode|all` 拆分：counters 不连 MinIO，transcode 不连 Redis。
 
----
-
 ## 3. 业务代码与基础设施的契约
 
 这一节是 SRE 看业务代码时最该关心的部分：代码里的语义直接决定网格、扩缩容和探针怎么工作。
@@ -311,9 +304,8 @@ counters 的 `APP_RUN_CRON=true`，每个 counters Pod 都会注册 cron，但 Z
 - `/health`：零 IO，只看进程活着；不查依赖，避免依赖抖动触发全体重启。worker 额外要求 15 秒心跳在 90 秒内推进，防止消费卡死但进程仍在。
 - `/ready`：HTTP 服务查 MySQL + Redis（2s 超时）；worker 只查 MySQL。Kafka 消费是否推进不放进探针，交给 lag 告警。
 - **Readiness 与降级语义冲突**：Redis 在代码里是可降级依赖（缓存回源、点赞降级），但 `/ready` 把它当硬依赖；Redis 故障超过 probe 阈值会把三个 HTTP 服务的 Pod 同时摘掉，降级路径根本收不到流量。
-- 停机顺序见 1.4；SRE 关注的是预算：最坏 30s+10s+5s 可能超过默认 terminationGrace 30s，且没有 preStop/传播等待，滚动更新可能有短暂 503。
+- 停机顺序与预算见 1.4：应用最坏 45s，大于 K8s 默认的 30s 宽限期，且没有 preStop/传播等待，滚动更新可能有短暂 503。
 - 被 SIGKILL/OOMKill 时，计数 pending 和 `PublishBuffer` 都不会 flush，这部分数据会丢。
----
 
 ## 4. 可观测性
 
@@ -396,7 +388,7 @@ otelx.InjectHeaders(ctx, headers)
 handler(otelx.ExtractHeaders(ctx, headersToMap(msg.Headers)), msg.Key, msg.Value)
 ```
 
-### 4.5 指标语义与三者的连接
+### 4.5 指标语义与三端关联
 
 业务指标（代码显式创建，不采样）：
 
@@ -419,15 +411,11 @@ Loki/Tempo/Prometheus 的关联只依赖几个稳定标识：
 
 日志只把 `level`、`container` 升为 Loki label；`trace_id` 留在正文，避免高基数打爆索引。
 
----
-
-## 5. HTTP 中间件与双 Token
-
-### 5.1 中间件
+## 5. 双 Token 与响应约定
 
 完整的挂载顺序与原因见 1.4；这里只展开双 Token 和响应约定。
 
-### 5.2 双 Token
+### 5.1 双 Token
 
 | Token | 位置 | 默认有效期 | 用途 |
 |---|---|---|---|
@@ -438,7 +426,7 @@ Loki/Tempo/Prometheus 的关联只依赖几个稳定标识：
 
 请求：解析 access；缺失/过期时解析 refresh，签发新 access，通过 `new-access-token` / `new-access-expiry` 响应头返回，不回查账号库。
 
-### 5.3 响应约定
+### 5.2 响应约定
 
 - 成功：HTTP 200，`code=3`；
 - 业务错误：HTTP 200，`code=4`；
@@ -446,8 +434,6 @@ Loki/Tempo/Prometheus 的关联只依赖几个稳定标识：
 - 系统错误：HTTP 500，`code` 为字符串细分码（`DB_TIMEOUT`、`REDIS_TIMEOUT`、`GRPC_UNAVAILABLE`、`MINIO_TIMEOUT` 等）。
 
 系统错误走 5xx 才能进入 spanmetrics 的 5xx 和 Istio 的异常点驱逐；业务错误走 200 意味着登录失败、参数错误在 5xx 指标里看不到。
-
----
 
 ## 6. 中间件在业务中的角色
 
@@ -598,7 +584,7 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 
 | 缺陷 | 影响 | 解决措施 |
 |---|---|---|
-| `PublishBuffer` 无Close（）且无 dropped 指标 | pod重启时。下线后会丢弃所有缓冲消息 | 实现Close 并 flush；实现优雅停机，将缓冲区的消息全部刷到消息队列，加 `kafka_publish_dropped_total`指标统计丢缓冲区消息数量 |
+| `PublishBuffer` 没有 `Close` 和 dropped 指标 | Pod 重启/下线时会丢弃全部缓冲消息 | 实现 `Close` 并在停机时 flush 缓冲；增加 `kafka_publish_dropped_total` 统计丢弃数量 |
 | 毒消息只记日志后提交 | 视频卡住，无 DLQ/失败原因 | 增加 `video.transcode.dlq` + failure_reason 指标/告警 |
 | 播放量每次详情 +1，无去重 | 热点视频放大流量，计数可被刷 | 事件 ID/用户+视频+时间窗去重；异步批量 |
 
@@ -612,7 +598,7 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 
 | 模式 | 代码行为 | 适合 | 风险 |
 |---|---|---|---|
-| 公开直链 | `PublicRead=true` 时启动 `SetBucketPolicy` 设匿名只读；`URL()` 返回 `{scheme}://{endpoint}/{bucket}/{key}` | 公开视频、封面、头像等可被任何人看的资源；CDN 友好 | 拿到 URL 就能读；bucket 策略配错会暴露对象|
+| 公开直链 | `PublicRead=true` 时启动 `SetBucketPolicy` 设匿名只读；`URL()` 返回 `{scheme}://{endpoint}/{bucket}/{key}` | 公开视频、封面、头像等可被任何人看的资源；CDN 友好 | 拿到 URL 就能读；bucket 策略配错会暴露对象 |
 | 预签名 | `PublicRead=false` 时 `PresignedGetObject` 生成带签名和过期时间的 URL；TTL 默认 24h | 私有文件、按用户/按次授权、临时下载 | URL 过期后 403；签名绑定 host、路径、方法和过期时间，改域名会失效；URL 泄露后在有效期内可被复用 |
 
 **最佳实践**
@@ -627,7 +613,7 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 | 维度 | 看什么 | 怎么判断/告警 |
 |---|---|---|
 | 容量 | `minio_bucket_usage_total_bytes`、`minio_cluster_capacity_usable_free_bytes`、`minio_node_disk_used_bytes`、PVC `kubelet_volume_stats_used_bytes`；`mc du` | 使用率 70% 预警、85% 告警；看日增长率和源文件/产物比例；worker 崩溃残留源对象会推高增长 |
-| 带宽 | `minio_s3_traffic_sent_bytes`、`minio_s3_traffic_received_bytes`、节点网卡、应用 Pod 网络；CDN 命中率 | 上传/转码/播放高峰是否打满节点带宽； |
+| 带宽 | `minio_s3_traffic_sent_bytes`、`minio_s3_traffic_received_bytes`、节点网卡、应用 Pod 网络；CDN 命中率 | 上传/转码/播放高峰是否打满节点带宽 |
 | 可用性/延迟 | `minio_s3_requests_total{api,code}`、`minio_s3_requests_errors_total`、请求 P99、`minio_cluster_nodes_offline_total`、磁盘延迟 | 4xx 先分 403（策略/预签名过期）和 404（key 错）；5xx 看磁盘/节点；P99 升高时对照父 span 和 `mc admin trace` |
 | 业务 SLO | 上传 PUT 成功率、媒体 GET 2xx、预签名失败率、播放首帧时间 | 按 bucket/operation 分；403 和 5xx 分开算；播放失败要能区分“URL 不可达”和“对象不存在” |
 
@@ -635,11 +621,10 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 
 | 缺陷 | 影响 | 解决措施 |
 |---|---|---|
-| Prometheus只抓取`/minio/v2/metrics/cluster`,业务代码里面没有span | 看不到慢到底是 MinIO 本身慢，还是 Pod 到 MinIO 的网络慢，还是 SDK / 业务代码慢 | 在 `storagex` 外包一层 OTel span：`storage.system=minio`、`operation`、`bucket`、`object_size`、`http.status_code`、`error.type`；key 只记前缀避免高基数；再加 `minio_client_request_duration_seconds`、`minio_client_errors_total`指标 |
-| 同一地址同时给 Pod 和浏览器 | 目前无论是浏览器客户端请求还是集群内部pod请求，都是走EIP:30900,对于集群内部请求来说，走EIP明显网络传输路程更长。 | 进行拆分：集群内部走 CoreDNS 域名 `minio.middleware:9000`；浏览器走 `media.temporary-demo.xyz` → Istio Gateway → MinIO `9000`（见下一条），不再走 EIP:30900 |
-| 上传经应用 Pod 转发 | 大文件占 video Pod 的 CPU/内存/带宽/临时磁盘；上传连接最长 1800s；扩容上传要扩整个应用；节点可能被临时文件打满 | 优先浏览器预签名直传 MinIO；应用只签发 URL、记录元数据；必须经应用时加 `MaxBytesReader`、大小限制、`ephemeral-storage`/`emptyDir.sizeLimit`，并考虑独立上传服务 |
-| 浏览器不认集群内部自建根CA签的证书 | 媒体静默失败：封面/头像裂图，播放器黑屏或一直转圈，上传成功但预览打不开；控制台`ERR_CERT_AUTHORITY_INVALID` ，不是 403； | `media.temporary-demo.xyz` 的 A 记录改成公网 CLB 的 IP`121.196.103.148`，和主站`temporary-demo.xyz` 一样，`*.temporary-demo.xyz` 的 Let's Encrypt 通配证书已经在 Istio Gateway 上，无需再配置。给`media.temporary-demo.xyz` 单独建一个 VirtualService，`/` 路由到`minio.middleware.svc.cluster.local:9000`|
----
+| Prometheus 只抓取 `/minio/v2/metrics/cluster`，业务代码里没有 span | 看不到慢在 MinIO 本身、Pod 到 MinIO 的网络，还是 SDK/业务代码 | 在 `storagex` 外包一层 OTel span：`storage.system=minio`、`operation`、`bucket`、`object_size`、`http.status_code`、`error.type`；key 只记前缀避免高基数；再加 `minio_client_request_duration_seconds`、`minio_client_errors_total` 指标 |
+| Pod 和浏览器共用同一地址 | 集群内请求也走 EIP:30900，链路明显绕远 | 集群内走 `minio.middleware:9000`；浏览器走 `media.temporary-demo.xyz` → Istio Gateway → MinIO `9000`，不再走 EIP:30900 |
+| 上传经应用 Pod 转发 | 大文件占用 video Pod 的 CPU/内存/带宽/临时磁盘；上传连接最长 1800s；扩容上传要扩整个应用；节点临时盘可能被打满 | 优先浏览器预签名直传 MinIO，应用只签发 URL、记录元数据；必须经应用时加 `MaxBytesReader`、大小限制、`ephemeral-storage`/`emptyDir.sizeLimit`，并考虑独立上传服务 |
+| 浏览器不认集群内部自建根 CA 签的证书 | 媒体静默失败：封面/头像裂图、播放器黑屏或一直转圈、上传成功但预览打不开；控制台报 `ERR_CERT_AUTHORITY_INVALID`，不是 403 | `media.temporary-demo.xyz` 的 A 记录改指向公网 CLB IP `121.196.103.148`，与主站 `temporary-demo.xyz` 一致；`*.temporary-demo.xyz` 的 Let's Encrypt 通配证书已在 Istio Gateway 上，无需另配；给 `media.temporary-demo.xyz` 单独建 VirtualService，`/` 路由到 `minio.middleware.svc.cluster.local:9000` |
 
 **浏览器访问 MinIO 全流程**
 
@@ -677,27 +662,21 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 | Redis 宕机 | 代码本可缓存回源/点赞降级，但 `/ready` 会摘掉 HTTP Pod，实际表现为入口 503 | Redis 错误率、ready 503、user-svc 的 200+code4 |
 | Kafka 抖动 | 直发失败进缓冲，接口不报错 | `kafka_publish_total{result="deferred"}`、缓冲满日志 |
 
----
-
 ## 8. 超时与跨切面细节
 
 这一节把散落在各层的超时和跨切面问题集中列出，便于按优先级修。
 
 ### 8.1 停机、请求与依赖超时
 
-#### 停机超时
+一个请求可能同时受三层超时约束，范围不同，不能混为一谈：
 
-应用内预算是：HTTP Shutdown 30s → gRPC GracefulStop 最多 10s → OTel flush 5s → wiring.Close → Kafka/Redis/MySQL。worker 是：cron.Stop 5s → 消费/flush 协程 10s → health 5s → OTel 5s。
+| 超时类型 | 起止范围 | 当前值/问题 | 处理方式 |
+|---|---|---|---|
+| 网关（Ingress） | 网关收到客户端请求 → 返回响应或断开上游 | 普通接口 30s、上传 1800s；GET 配 `attempts=2、perTry=5s`（天然幂等） | 对外防护，不是业务 SLO 目标；超时返回 504，业务若没正确传 ctx 仍可能继续执行 |
+| 业务 Context | 单请求业务逻辑内部 | 视频详情未设总 deadline，3 个串行 gRPC 各 3s，最坏 9s | 在 logic 入口加总预算；子调用更长的 timeout 会被父 ctx 截断，`context.WithoutCancel` 会切断取消链（如 singleflight 缓存回填） |
+| 停机（K8s） | SIGTERM → SIGKILL 的等待窗口 | 应用最坏 30s+10s+5s=45s，K8s 默认 `terminationGracePeriodSeconds=30s`，收尾会被截断 | service/worker 的 Pod spec 调到 60s（位置见 1.4）；只影响优雅退出，节点宕机不会触发 |
 
-这些数字都是“等待上限”，不是固定耗时；真正硬上限是 K8s 的 `terminationGracePeriodSeconds`。当前 chart 没设，默认 30s，小于 HTTP 最坏 45s，所以最后 15s 会被 SIGKILL 截断。
-
-要在 `project-infra/apps/micro-bl/templates/deployments.yaml` 的 service 和 worker 两个 Pod spec 加：
-
-```yaml
-terminationGracePeriodSeconds: 60
-```
-
-60s 覆盖 45s 应用预算，并给 Istio sidecar/preStop（Kubernetes 的 容器终止前钩子，Pod 终止前执行。用来做优雅下线、清理逻辑；但它只是 “尽力执行”，节点宕机这类场景不会触发） 留余量。
+停机顺序、应用侧预算和 `terminationGracePeriodSeconds: 60` 的修改位置见 1.4，这里不再重复。下面展开最需要改的业务超时。
 
 #### 视频详情的整体 deadline
 
@@ -714,30 +693,6 @@ defer cancel()
 子调用里的 `context.WithTimeout(ctx, 3s)` 会被父 ctx 的 1s 截断，不会真的等 3s；前提是所有下游都传这个 ctx。能并行的 `GetUser`/状态/关注可以并行，整体预算不变。
 
 建议：详情 800ms~1s；普通列表/写接口 3~5s；上传单独 25 分钟左右（小于网关 1800s）。
-
-#### 网关超时、业务 Context 超时、K8s 停机超时对比
-
-**网关（Ingress）路由超时**
-
-- **范围**：网关收到客户端请求开始计时，直到网关返回响应给客户端。普通接口 30s，上传 1800s。一般来说，Get请求都是配置重试的，因为天然幂等，`GET attempts=2、perTry=5s`就是重试2次，每次超过5s就重试。
-- **行为**：超时则返回 `504 Gateway Timeout`，主动断开和上游业务 Pod 的连接。
-- **局限**：只是网关层面兜底；如果业务没有正确传递 ctx，网关断开后业务进程还可能继续执行。
-- **定位**：对外防护，不是业务 SLO 目标。
-
-**业务代码 Context 超时**
-
-- **范围**：业务逻辑内部控制单请求最大耗时，例如视频详情设置总 deadline：1s。
-- **行为**：父 ctx 超时会向下传播，下游 DB、Redis、gRPC 调用一起被取消；子调用自己写的更长超时会被父 ctx 截断。
-- **目的**：主动控制 P99，避免多个串行调用叠加拉高延迟；独立于网关超时，应该远小于网关超时。
-- **特例**：`context.WithoutCancel` 会切断取消链，不受上层超时影响（如 singleflight 缓存回填）。
-- **优化方向**：无依赖的查询改成并行，在同一个总时间预算内执行。
-
-**停机超时**
-
-- **范围**：Pod 删除 / 滚动更新时，收到 `SIGTERM` 之后，到被 `SIGKILL` 强杀之前的等待窗口。
-- **当前问题**：原默认值 30s，小于应用优雅关闭最坏预算（45s），收尾流程会被强制截断（OTel 没刷完、缓冲消息丢失等）。
-- **修改方案**：调整为 `terminationGracePeriodSeconds: 60`，给应用关闭逻辑 + Istio sidecar + preStop 预留余量。
-- **注意**：只管控 Pod 下线优雅退出，和正常请求响应超时无关；节点宕机时这套流程不会执行。
 
 ### 8.2 其他跨切面细节
 
