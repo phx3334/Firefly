@@ -464,7 +464,7 @@ patches:
 production 环境换镜像仓库地址（对应 Jenkins 推到 Harbor 的场景），并且引用目录树里的 hpa、configmap、ingress，redis 这类高可用中间件则用 helmCharts 引入：  
 ``` yaml
 # overlays/production/kustomization.yaml
-resources:     #
+resources:     # resources下面的这些是引入对应的资源，以便kustomization.yaml根据对应配置将他们再重新渲染成对应环境的配置，没有在额外涉及到的字段变更就按照原样输出对应的yaml文件，提交给集群。
   - ../../base         
   - hpa.yaml                     
   - configmap.yaml               
@@ -534,4 +534,11 @@ kubectl diff -k overlays/staging       # 2. 和集群现状逐字段比对，app
 kubectl apply -k overlays/staging      # 3. 正式下发
 kubectl get deploy,svc -n staging      # 4. 验证：命名空间、vote- 前缀、副本数都应到位
 ```
-### kustomize与helm对比
+
+## kustomize与helm应用
+
+两者不是上下游关系，而是功能重叠的两个选择：**都在解决"同一份 manifest 怎么适配不同环境"**（helm 用模板 + values，kustomize 用 base + overlay 字段覆写），所以多数团队是**二选一**，而不是必须一起用。
+
+选择上就看一句话：需要把应用打包分发、有复杂依赖和 hook（比如数据库迁移）、需要 `helm list/history/rollback` 这套 release 管理，用 Helm；需要完整暴露 K8s API 细节、对现成 manifest 做任意字段覆写、多环境 base + overlay 管理，用 Kustomize。
+
+混合时要清楚代价：通过 `helmCharts` 渲染的中间件不会留下 Helm release 记录，`helm list` 看不到、`helm rollback` 也不可用；而且 `kubectl apply -k` 不会渲染 `helmCharts`，生产上得用 `kustomize build --enable-helm ... | kubectl apply -f -`，渲染机还得装 helm。
