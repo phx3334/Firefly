@@ -45,6 +45,97 @@ vote/                        # chart 根目录（也是 helm 命令执行的路�
 - `charts/` 里是 `helm dependency update` 拉下来的 `.tgz`，安装时自动解压渲染，所以 `templates/` 里看不到中间件的资源。
 - `NOTES.txt` 不是 K8s 资源，只在命令行输出，常用来打印访问地址、查看日志的提示命令。
 - `helm lint vote`（静态检查）和 `helm template vote .`（只渲染不提交，本地预览最终 yaml）是改动模板后的两个常用验证命令。
+
+**模板文件的作用与用法**：`templates/` 下每个文件就是一类 K8s 资源的模板，直接用投票应用的 `templates/vote-deployment.yaml` 举例：
+
+``` yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "vote.fullname" . }}
+  labels:
+    {{- include "vote.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.vote.replicas | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "vote.selectorLabels" . | nindent 4 }}
+  template:
+    metadata:
+      labels:
+        {{- include "vote.selectorLabels" . | nindent 4 }}
+    spec:
+      containers:
+      - name: vote
+        image: "{{ .Values.vote.image }}:{{ .Values.vote.tag }}"
+        ports:
+        - containerPort: 80
+          name: vote
+```
+
+配套的 `values.yaml`：
+
+``` yaml
+vote:
+  image: dockersamples/examplevotingapp_vote
+  tag: latest
+  replicas: 2
+```
+
+`helm template vote .` 渲染后（节选），模板就变成了真正的 Deployment：
+
+``` yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vote
+  labels:
+    helm.sh/chart: vote-0.1.0
+    app.kubernetes.io/name: vote
+    app.kubernetes.io/instance: vote
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vote
+      app.kubernetes.io/instance: vote
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vote
+        app.kubernetes.io/instance: vote
+    spec:
+      containers:
+      - name: vote
+        image: "dockersamples/examplevotingapp_vote:latest"
+        ports:
+        - containerPort: 80
+          name: vote
+```
+
+- 模板文件本身不是合法 K8s manifest，带 `{{ }}` 的部分集群不认识；渲染后就是普通 YAML，和手写的没有任何区别。所以模板改完第一时间用 `helm template` 看最终产物。
+- `{{ .Values.vote.image }}`、`{{ .Values.vote.tag }}` 的值都来自 values.yaml，模板只负责“取”；想外露的参数必须在 values.yaml 写默认值，`replicas` 后面的 `| default 1` 是兜底，values 里漏写也不会渲染成空。
+- `vote.fullname`、`vote.labels`、`vote.selectorLabels` 都来自 `_helpers.tpl`；`| nindent 4` 负责把片段整体缩进 4 个空格，和 `{{- ... }}` 搭配使用，否则渲染出的 YAML 缩进会错。
+- 同一个 `vote.selectorLabels` 在 `spec.selector.matchLabels` 和 `template.metadata.labels` 各引用一次，两处永远一致；手写时只改一处，Service 就选不中 Pod。
+- `image` 用引号包起来，防止 tag 是数字或带特殊字符时被 YAML 解析成其他类型。
+- 文件名 `vote-deployment.yaml` 只给人看，决定资源类型的是 `kind: Deployment`；一个文件里放多个资源用 `---` 分隔也可以。
+
+**自研 chart 常用命令**：
+
+```bash
+helm create mychart                                   # 生成脚手架：Chart.yaml、values.yaml、templates/（deployment/service/ingress/hpa/serviceaccount/_helpers.tpl/NOTES.txt）等，删掉用不上的示例模板
+helm template myapp ./mychart -f values-prod.yaml     # 只渲染不提交，本地看最终 manifest 是否符合预期
+helm install myapp ./mychart -n prod --create-namespace -f values-prod.yaml   # 首次安装
+helm upgrade myapp ./mychart -n prod -f values-prod.yaml                      # 迭代升级；写成 upgrade --install 可幂等（不存在则装、存在则升级）
+helm list -n prod                                     # 查看 release 及其状态、chart 版本
+helm history myapp -n prod                            # 查看 revision 历史
+helm rollback myapp 1 -n prod                         # 回滚到指定 revision（rollback 也会生成新 revision）
+helm get manifest myapp -n prod                       # 查看该 release 当前渲染出来的真实 manifest
+helm package mychart                                  # 打成 mychart-0.1.0.tgz
+helm push mychart-0.1.0.tgz oci://harbor.mycompany.com/charts   # 推到 OCI 仓库（先 helm registry login）
+helm uninstall myapp -n prod                          # 卸载整个 release（删除它创建的资源）
+```
 ### 示例投票应用举例
 `/templates`文件夹下面都是各种资源的模板文件，有：  
 ``` yaml

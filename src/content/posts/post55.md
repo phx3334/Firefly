@@ -2071,7 +2071,283 @@ receivers:
 
 4. **Prometheus → Tempo（指标点跳 trace）**：靠 exemplar 实现，需要三处配合：
    - collector 的 `spanmetrics` 开启 `exemplars.enabled: true`，派生 `calls_total`/`duration_seconds` 时把 span 的 `trace_id` 附在数据点上；
-   - Prometheus 开启 `enableFeatures: [exemplar-storage]`，否则 exemplar 被丢弃；此外，exemplar 存储在pod的内存中，重启后会丢失，如果数据量比较大的话，可以存储到对象存储里面。
+   - Prometheus 开启 `enableFeatures: [exemplar-storage]`，否则 exemplar 被丢弃；此外，exemplar 存储在pod的内存中，重启后会丢失，如果数据量比较大的话，可以在prometheus短期保留一些数据外，还可以将数据持久化到外部对象存储里面。
    - Grafana 查询 Prometheus 指标时在面板/查询选项里显示 exemplar，点数据点上的 exemplar 标记即可拿到 `trace_id` 跳 Tempo（数据源里可通过 `exemplarTraceIdDestinations` 把 trace_id 映射到 `uid: tempo` 实现点击直达）。
 
-**整条排查链路**：Grafana 指标面板发现 5xx 或延迟异常 → 点 exemplar 跳到 Tempo 看具体 trace → 在 trace 里按 trace_id 跳到 Loki 看该请求的日志；反过来也可以从 Loki 日志里的 `TraceID` 跳到 Tempo，再看对应的指标。三个数据源各存各的（Prometheus 指标、Tempo trace、Loki 日志），不做数据复制，完全靠 `trace_id` + 固定 uid 的互跳配置关联。
+### 总结
+
+**Mimir / Thanos 简单介绍**：两者都是 Prometheus 生态的**长期存储 + 全局查询后端**，解决单机 Prometheus 本地 TSDB 容量小、保留期短、不能跨集群汇总的问题。做法都是让 Prometheus 通过 `remote_write` 把指标复制到后端，后端把 TSDB block / 索引存到对象存储（S3/OSS），Grafana 通过兼容 PromQL 的查询接口读取。区别是：**Thanos** 出现更早，常用 Sidecar + Store Gateway + Querier + Compactor 模式，适合给已有 Prometheus 做长期存储和多集群去重查询；**Mimir** 是 Grafana Labs 的 remote_write 原生后端，多租户、水平扩展能力更强，适合大规模云原生平台。本项目未部署二者，仍是单机 Prometheus + 本地 PVC。
+
+**目前项目的查询流程**（Grafana 在 `observability` 命名空间，数据源 `access: proxy`，由 Grafana 后端按数据源地址请求）：
+
+```text
+Grafana
+ ├─ Prometheus 数据源 →GET http://prometheus-kube-prometheus-prometheus:9090/api/v1/query_range
+ |                     ?query=sum by (service_name) (rate(calls_total%7Bhttp_status_code%3D~%225..%22%7D%5B5m%5D))
+ |                     &start=1700000000
+ |                     &end=1700003600
+ |                     &step=15s
+ │                   → Prometheus 查本地 TSDB（PVC 上的 block + 内存）
+ │                   → exemplar 单独存内存，Grafana 调 /api/v1/query_exemplars 查
+ │     
+ │
+ ├─ Tempo 数据源 → http://tempo:3200
+ │     /api/traces/<traceID>(或者/api/search/......)
+ │     → 最近的 trace 在 ingester（内存/WAL），较旧的从 MinIO `tempo-prod` 的 block 读
+ │
+ └─ Loki 数据源 → http://loki:3100
+       /loki/api/v1/query_range/......
+       → 查本地 PVC 上的 chunks + TSDB 索引
+```
+
+查询之后通过 `trace_id` 互跳：Prometheus exemplar → Tempo；Loki 用 `derivedFields` 从日志提 `trace_id` → Tempo；Tempo 用 `tracesToLogsV2` → Loki、`tracesToMetrics` → Prometheus。
+
+**生产上的查询路径**（引入长期存储后，Grafana 依然不直接读对象存储，只改数据源 URL 指向查询入口）：
+
+```text
+写入：
+  Prometheus（抓取 + 短期本地 TSDB + 规则评估）
+      │ remote_write（指标 + exemplar）
+      ▼
+  Mimir / Thanos ──▶ 对象存储（S3/OSS/MinIO：TSDB block、索引、长期保留）
+  Tempo：collector → ingester WAL → flush block → 对象存储
+
+查询：
+Grafana
+ ├─ 指标（数据源 URL 改成 Mimir query-frontend/querier 或 Thanos Querier，仍是 PromQL API）
+ │     ├─ 最近时间范围 → Mimir ingester / Thanos Sidecar（Prometheus 本地 TSDB）
+ │     ├─ 较旧时间范围 → store-gateway 读对象存储里的 block 和索引
+ │     └─ 合并、去重后返回；exemplar 从后端 exemplar API 查 trace_id
+ │
+ ├─ Tempo（数据源 URL 改成 Tempo query-frontend/querier）
+ │     Grafana → Tempo query-frontend（查询入口，做查询拆分、排队、缓存）
+ │                   │
+ │                   ▼
+ │               querier（无状态，可多副本）
+ │                   ├─ 最近数据 → ingester（多副本，各自 WAL + 对象存储）
+ │                   └─ 历史数据 → backend worker/store-gateway 读对象存储 block
+ │     compactor 独立部署，单独做 block 压缩和保留期清理
+ │     distributor 独立部署，负责写入路由和副本复制
+ │
+ └─ Loki（生产长期方案同理：query-frontend/querier → ingester + 对象存储 chunks/index）
+```
+
+整体上，长期存储只是把“本地 PVC 的短期数据”换成“本地/ingester 短期数据 + 对象存储长期数据”，Grafana 的数据源、PromQL/LogQL 查询、uid 互跳配置都保持不变，变化集中在后端如何合并最近数据和历史 block。
+
+## 补充
+
+### kustomize在项目中的作用
+
+kustomize 在这里主要解决四个问题：
+
+- **base/overlay 复用**：base 与环境无关，prod overlay 只写差异（副本数、资源 limits、保留期、NodePort、域名等），避免复制整份 YAML；
+- **ConfigMap 自动生成与滚动**：`configMapGenerator` 把配置文件现场生成 ConfigMap，并自动加内容 hash 后缀；配置变化后 Deployment 引用的 ConfigMap 名变化，触发滚动更新；
+- **namespace / patch 统一处理**：如 `namespace: observability` 批量落命名空间，patch 只改个别字段（Service 类型、资源、host）；
+- **CRD 实例编排**：像 Prometheus Operator 的 ServiceMonitor/PrometheusRule 这类 CR，用一个 `kustomization.yaml` 列出统一 apply。注意 **CRD 本身不是 kustomize 创建的**，而是 Helm chart 在 bootstrap 阶段先安装好；kustomization 里只包含 CR 实例，依赖 CRD 已就绪后再 apply。
+
+### apps/目录下是如何搭建helm的
+
+`apps/micro-bl` 是项目自研的业务 Helm Chart，用来一次管理 user / video / interaction / worker / web 这些结构相似的业务负载：
+
+```text
+apps/micro-bl/
+├── Chart.yaml              # apiVersion v2，name: micro-bl，type: application，version 0.1.0
+├── values.yaml             # 基础值：镜像仓库、各服务副本/端口/资源、配置、worker、web、HPA、Secret 引用等
+├── values-prod.yaml        # prod 覆盖：replicas、worker min/max、sampleRatio、externalSecret、MinIO endpoint 等
+└── templates/
+    ├── _helpers.tpl        # fullname、namespace、labels、镜像名、configMap/secret 名等命名函数
+    ├── deployments.yaml    # range .Values.services 生成 user/video/interaction 等 Deployment
+    ├── web.yaml            # 前端 web Deployment + Service
+    ├── services.yaml       # 各服务 ClusterIP Service（HTTP/gRPC 端口）
+    ├── configmap.yaml      # 渲染非敏感配置（如 OTEL endpoint、sampleRatio、Redis/MinIO 地址等）
+    ├── secret.yaml         # 未指定 existingSecret 时自建 Secret；prod 走外部 micro-bl-credentials 不渲染
+    ├── serviceaccount.yaml # 业务共用 SA
+    ├── scaledobject.yaml   # KEDA ScaledObject（HPA / Kafka lag 扩缩容）
+    └── NOTES.txt      #它不会作为 Kubernetes 资源 apply 到集群，helm安装成功后渲染并打印到终端，类似安装完成后的“使用说明”。
+```
+
+模板编写要点：
+
+- **用循环复用模板**：`deployments.yaml` 里 `range $name, $svc := .Values.services`，每个服务从 values 读取 `replicas`、`httpPort`、`grpcPort`、`dbName`、`resources`，生成对应 Deployment；`_helpers.tpl` 里的 `micro-bl.image` 用 `images.registry` + 组件名 + `images.tag` 拼出镜像地址，保证和 Tekton 推送的镜像名一致；
+- **配置变更自动滚动**：Deployment 的 `annotation` 里放了 `checksum/config`、`checksum/secret`，ConfigMap/Secret 内容变化时 Pod template hash 变化，触发滚动更新，避免改了配置还跑旧值；
+- **外部 Secret 切换**：`_helpers.tpl` 的 `micro-bl.secretRefName` 判断 `.Values.secret.existingSecret`，prod 指定 `micro-bl-credentials` 后使用外部 Secret，不在仓库渲染明文；
+- **探针与端口命名**：readiness `/ready`、liveness `/health`；gRPC 端口名必须以 `grpc` 开头，Istio 才能按协议识别；端口名还受 15 字符限制做了 trunc。
+- **ServiceAccount**：没有绑定任何 Role/RoleBinding。`serviceaccount.yaml` 里只创建了一个 `<fullname>-app`（prod 为 `micro-bl-app`），设置 `automountServiceAccountToken: false`；该设置即不给该SA分配向apiserver标识自己身份的token,因为业务代码不访问 Kubernetes API。至于为什么还要显式的写一个SA,因为不写的话，集群会默认吧default SA 给业务用，这样业务pod的身份会不明了，此外会带上用于身份标识的token。
+
+values 分层与发布流程：
+
+```text
+Chart values.yaml（默认）
+   + values-prod.yaml（prod 覆盖）
+   → ArgoCD Application apps-micro-bl（repoURL=manifest 仓，path=apps/micro-bl，
+        helm.valueFiles=[values-prod.yaml]，destination=micro-bl）渲染并同步
+   → Tekton update-gitops 只回写 values-prod.yaml 的 images.tag（commit SHA）和 pullPolicy
+   → ArgoCD 发现变更，滚动更新业务 Deployment
+```
+
+### 项目目前存储策略
+
+项目里有两套 StorageClass，所有 PV 都是**动态供应**（仓库里没有手写 PV 清单）：
+
+- **默认 StorageClass `local-path`**：落盘在 worker 的 `/data/local-path`（worker 80G ESSD 数据盘），PV 与节点绑定、RWO；
+- **`alicloud-disk-essd`**：阿里云云盘 CSI，只给 MySQL 用，通过 worker 绑定的 RAM 角色 `micro-bl-csi` 调云 API，不存 AK。
+
+#### 1. 云盘挂载（阿里云 ESSD 动态云盘）
+
+| 组件 | 容量 | 说明 |
+|---|---|---|
+| MySQL primary | 20Gi | 唯一显式指定 `storageClass: alicloud-disk-essd` 的 PVC；按量 ESSD，Pod 调度到哪个 AZ 就在哪个 AZ 创建云盘，可跨节点重新挂载，适合数据库关键数据 |
+
+补充：所有 worker 节点的系统盘和数据盘本身也是阿里云 ESSD（terraform `cloud_essd`），但节点数据盘是作为节点本地盘给 local-path 用的，不提供跨节点漂移。
+
+#### 2. 本地盘挂载（local-path PVC / hostPath）
+
+**local-path PVC（默认 SC，数据落在节点 `/data/local-path`，节点绑定）**：
+
+| 组件 | 容量（prod） | 用途 |
+|---|---|---|
+| MinIO | 15Gi（base 50Gi） | 本地对象存储后端的数据盘（实际存媒体和 trace block） |
+| Kafka | 10Gi | broker 数据 |
+| Redis | master 5Gi + replica 5Gi × 2 | 主从节点持久化 |
+| Prometheus | 5Gi（base 8Gi） | TSDB 指标数据（StatefulSet volumeClaimTemplate） |
+| Alertmanager | 1Gi | 静默/通知状态 |
+| Grafana | 1Gi | Grafana 数据（数据源/看板由 provisioning 提供） |
+| Loki | 3Gi | chunks + TSDB 索引（`/var/loki`） |
+| Tempo | 1Gi | 只放 WAL（`/var/tempo`），trace block 上传 MinIO |
+| Harbor | registry 5Gi、trivy 1Gi，database/redis/jobservice 各 1Gi（base registry 10Gi/trivy 2Gi） | 镜像仓库及内部依赖 |
+| Tekton source workspace | 每次 PipelineRun 2Gi | `volumeClaimTemplate` 建的临时 RWO PVC，放业务仓库源码 |
+
+**hostPath（节点本地路径，不是 PV/PVC）**：
+
+- `otel-collector-agent`：只读挂 `/var/log/pods`（采集容器日志），可写挂 `/var/lib/otelcol`（存 filelog 断点位点）；
+- 节点底层（Ansible 安装配置，落在节点本地磁盘，不是 PV/PVC）：
+  - master `/var/lib/etcd`：etcd 集群状态数据（所有 K8s 对象、配置、Secret 等元数据），是集群最核心的数据，靠定时快照备份；
+  - worker `/data/kubelet`：kubelet 工作目录，存 Pod 运行目录、emptyDir/volume 挂载点、device plugin、checkpoint 等；
+  - worker `/data/containerd`（`containerd_root`）：containerd 运行时数据，存镜像层、snapshot、容器元数据；放在 80G 数据盘上，避免镜像把系统盘撑满；
+  - worker `/data/local-path`（`local_path_root`）：local-path-provisioner 的存储根目录，所有 local-path PVC 的实际数据都落在这里。
+
+**emptyDir（Pod/任务级临时卷，跟着 Pod 生命周期销毁）**：
+
+- Tekton 的 `gitops` workspace：PipelineRun 级 emptyDir，只给 `update-gitops` 三个 step 共享（克隆/改 tag/推送 manifest 仓），结束后销毁；
+- `build-scan-push` 的 `buildkit-state`：TaskRun 级 emptyDir，挂到 `/home/user/.local/share/buildkit` 存 BuildKit 运行状态，随 TaskRun 销毁（镜像缓存走 Harbor `buildcache-*`）；
+- `otel-collector-agent` 的 `/tmp`：容器只读根文件系统下的可写临时目录，Pod 重建清空。
+
+#### 3. 对象存储（MinIO S3）
+
+| 项 | 内容 |
+|---|---|
+| 运行形态 | MinIO 部署在 `middleware`，本身的数据盘是 local-path PVC（prod 15Gi）；对外提供 S3 兼容 API，集群内 `minio.middleware:9000`，浏览器/外部走 NodePort 30900 |
+| 桶 | `micro-bl`（视频源文件、转码后视频、封面、头像等业务媒体）、`tempo-prod`（Tempo 的 trace block） |
+| 使用方 | 业务服务读写 `micro-bl` 桶；Tempo 通过 S3 接口写 `tempo-prod` 桶，凭据 `tempo-s3`、TLS 走内部 CA |
+| 持久化边界 | 数据最终落在 MinIO 所在的 local-path PVC 上；MinIO Pod 重建/重调度到另一节点时受本地卷绑定影响；生产可换阿里云 OSS 或分布式 MinIO + 云盘 |
+
+### 环境变量
+
+项目里环境变量按“敏感/非敏感、是否由 Helm 渲染、是否进仓库”分成几种定义方式：
+
+- **ConfigMap + `envFrom.configMapRef`**：业务 chart 的 `configmap.yaml` 生成 `micro-bl-config`，`envFrom` 整包注入 `APP_DATABASE_HOST`、`APP_REDIS_HOST`、`APP_OTEL_ENDPOINT` 等非敏感配置；
+- **Secret + `envFrom.secretRef`**：业务 Pod 用 `micro-bl-credentials` 整包注入 `APP_DATABASE_PASSWORD`、`APP_JWT_ACCESS_TOKEN_SECRET` 等，键名即环境变量名；
+- **Secret + `secretKeyRef`**：键名和环境变量名不一致时逐项映射，如 `tempo-s3` 的 `accessKey`/`secretKey` → `TEMPO_S3_ACCESS_KEY`/`TEMPO_S3_SECRET_KEY`，`grafana-admin` → `GF_SECURITY_ADMIN_PASSWORD`；
+- **Deployment 直接写 `env.value`**：少量非敏感值，如 `TEMPO_S3_BUCKET`、`TAIL_SAMPLE_PERCENT`、`APP_WORKER_MODE`；
+- **第三方 chart `existingSecret`**：MySQL/Redis/MinIO/Harbor 从外部 Secret 注入 env，不把密码写进 values；
+- **Secret 挂载为文件**：`harbor-push` 的 dockerconfig、`dingtalk-webhook-config` 的 `config.yml`、`harbor-tls` 的 `ca.crt`。
+
+#### 总结：项目如何做到凭据不暴露到仓库的
+
+- **仓库只存“凭据契约”**：仓库只写 Secret 名称、命名空间、键名和消费者，不写密码本体；示例文件用 `*.example.yaml` 和 `REPLACE_...` 占位符；
+- **Helm values 只写引用**：用 `existingSecret: micro-bl-credentials`、`auth.existingSecret: mysql-credentials` 等，模板不渲染含明文的自建 Secret；
+- **Secret 独立创建**：真实 Secret 由 `kubectl create secret` 或 CI 变量注入，不随仓库和 kustomize 下发；
+- **构建/部署凭据不随 kustomize 下发**：`harbor-push`、`gitops-token`、`codeup-credentials` 等不在 kustomization 的 resources 里，由集群单独创建；
+- **敏感内容走文件挂载**：dockerconfig、webhook config、证书通过 Secret volume 挂载，不写进镜像或 values；
+- **非明文哈希例外**：ArgoCD 管理员密码以 bcrypt 哈希保存，不可逆，不属于明文凭据。
+
+#### 生产级改进
+
+项目目前的做法是“值不进仓库 + 手工/CI 创建 Secret”
+
+现在稍微有点规模的公司，主流做法是**外部集中管理密钥 + External Secrets Operator（ESO）同步进集群**：密码原件统一放在 Vault（开源的密钥管理服务，密码、证书、AK 这类敏感值集中存进去，按路径控制谁能读、谁在什么时候读过都有审计；也可以换成云厂商的 KMS 凭据管家，ESO 侧用法基本一样），集群里只跑 ESO，按 Git 里的 `ExternalSecret` 声明定时把值同步成普通 K8s Secret：
+
+- **Vault 是唯一真源**：按 `prod/<应用>/<凭据组>` 组织 KV，改密码、轮换只操作 Vault；Git 里只留指向路径的 `ExternalSecret` 声明，连密文都不入库。etcd 里的 K8s Secret 变成 ESO 同步出来的副本，不再是人工维护对象。
+- **ESO 用 Kubernetes 认证读 Vault**：ESO 拿自己的 ServiceAccount JWT 到 Vault 的 kubernetes auth 换短期 token，Vault role 绑定“哪个命名空间的哪个 SA 才能读哪个 path”，集群里不放 Vault token 或静态 AK，读取权限只到指定路径：
+
+```sh
+# Vault 侧：只允许 ESO 的 SA 读 prod/micro-bl 下的键
+vault policy write eso-micro-bl - <<EOF
+path "kv/data/prod/micro-bl/*" { capabilities = ["read"] }
+EOF
+vault write auth/kubernetes/role/eso-micro-bl \
+  bound_service_account_names=external-secrets \
+  bound_service_account_namespaces=external-secrets \
+  policies=eso-micro-bl
+```
+
+```yaml
+apiVersion: external-secrets.io/v1beta1
+kind: ClusterSecretStore
+metadata:
+  name: vault-prod
+spec:
+  provider:
+    vault:
+      server: https://vault.internal:8200
+      path: kv
+      version: v2
+      auth:
+        kubernetes:
+          mountPath: kubernetes
+          role: eso-micro-bl
+          serviceAccountRef:
+            name: external-secrets
+            namespace: external-secrets
+```
+
+- **ExternalSecret 声明“要哪个 path、同步成哪个 Secret”**：
+
+```yaml
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: micro-bl-credentials
+  namespace: micro-bl
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: vault-prod
+    kind: ClusterSecretStore
+  target:
+    name: micro-bl-credentials
+  dataFrom:
+    - extract:
+        key: prod/micro-bl/credentials
+```
+
+Vault 里这 6 个键保持和现有键名一致（`APP_JWT_ACCESS_TOKEN_SECRET`、`APP_DATABASE_PASSWORD` 等），`extract` 会把整组键原样展开成 Secret 的 data，业务 chart 的 `existingSecret: micro-bl-credentials` 和 `envFrom.secretRef` 完全不用改。键名不一致的（`tempo-s3` 的 `accessKey`/`secretKey`、`grafana-admin` 的 `adminPassword`）用 `data` 逐项 `remoteRef.property` 映射。MinIO 同组凭据在三个命名空间各一份的场景，改成三个 namespace 各写一个 `ExternalSecret` 指向同一个 Vault path，由 ESO 各自同步，不再靠人手保证一致。
+
+- **轮换与生效**：改 Vault 后，ESO 在下一个 `refreshInterval` 更新 K8s Secret，但 `envFrom` 注入的环境变量不会让 Pod 自己重启。项目 Deployment 的 `checksum/secret` 算的是 chart 内 `secret.yaml` 的渲染结果，prod 走 `existingSecret` 时该模板渲染为空，hash 不会随外部 Secret 变化，所以生产上要配合 Reloader（监听 Secret 变更自动触发滚动重启）；数据库密码这类消费方和提供方都要改的，走“新旧密码并存过渡”的轮换顺序，避免 ESO 更新 Pod 重启的窗口里连不上。
+- **审计与权限**：Vault 开 audit log，能查谁在什么时候读了哪个 path；写权限只给密钥管理员，ESO 只有读权限。
+- **引导顺序**：ESO 读 Vault 依赖 SA JWT，要先装 Vault、配好 kubernetes auth 和 role、再装 ESO，最后 apply `ExternalSecret`；在这之前仍可用 `kubectl create secret` 作为 bootstrap 兜底，业务 chart 的引用方式不变。
+
+## 压测和混沌工程
+
+### 压测（k6）
+
+压测脚本和 Job 在 `chaos/loadtest/`：`k6-read.js` 支持 smoke / ramp / extreme / spike / breakpoint / limit / background 场景，`k6-write.js` 测点赞写，`k6-job.yaml`、`k6-extreme-job.yaml`、`k6-background-job.yaml` 是在集群内跑的 Job。测试从集群内直打 `istio-ingress.istio-system`（Host 头 `120.55.117.70`），不走公网 SLB/Cloudflare；用 `VIDEO_ID_POOL=1-201` 随机视频 ID 打散 Kafka 分区。
+
+| 轮次 | 场景 | 结果 | 发现/处理 |
+|---|---|---|---|
+| 第一次 | ramp 10→150 rps，7m30s | 30,447 请求，失败 14.83%，p95 923ms | 服务间 gRPC 全 500：端口名写成 `user-rpc`/`video-rpc`，Istio 没识别出这是 gRPC，按普通 HTTP/1.1 转发，导致 gRPC 的 HTTP/2 连接被 Envoy 重置；把端口名改成 `grpc-<svc>` 后恢复 |
+| 第二次（修复后） | 同上 | 30,446 请求，**0 失败**，checks 100%，avg 155ms / med 3.47ms / p95 928ms | `/api/v1/video/detail` 约 1s：Tempo 显示根 span 1s 但子 span 都在 5ms 内，定位到 `kafka.Writer{Async:false}` 未设 `BatchTimeout`，kafka-go 默认等 1s 才 flush；改成 10ms 后详情延迟回落 |
+| 第三次 breakpoint | 100→3000 rps，13m | 1,262,999 请求，5 失败（99.99%），avg 15ms / med 8.68ms / p95 48ms / max 275ms | 用户侧无拐点；内部 video/user HPA 已到 6/6、MySQL 连接 124/151；|
+| 第四次 limit | 2000→8000 rps，约 6m | 1,644,146 请求，**60.15% 失败**，p95 2.19s，max 60s，k6 dropped 125,853 | 主因是快速扩容时 MySQL 连接被拒（6 万+ `connect: operation not permitted`），Cilium 身份/网络策略在新 Pod 大批创建时尚未收敛；次因 k6 生成器 6000+ 档到顶。结论：当前配置实用上限约 **3000～4000 rps** |
+
+压测还暴露了网关重试放大：VirtualService `retries.attempts=2` 在饱和时把一次超时变成 3 次请求（同一条 trace 出现 3 个 `GET /api/v1/video/list` span），延迟和 DB 压力被放大；生产应限制重试次数并配合重试预算/熔断/入口限流。
+
+### 混沌工程（Chaos Mesh）
+
+Chaos Mesh 已安装（控制面 Pod 排除 master），实验清单在 `chaos/experiments/`，用 `k6-background-job` 以 80 rps 跑 30 分钟背景流量，逐个注入故障观察指标与恢复：
+
+| 实验 | 注入方式 | 结果 | 结论 |
+|---|---|---|---|
+| video CPU stress | StressChaos 对 video 单 Pod 打 90% CPU，5m | 单 Pod CPU 1812m（Pod cgroup 内 throttling），KEDA 触发扩容；因 maxReplicas 仍是 12，实际扩到 12 而非预期 6 | KEDA CPU 扩缩容生效；实验前要把 `maxReplicas` 复位到 6 |
+|  video→MySQL 延迟 | NetworkChaos 对 video→MySQL 双向 200ms 延迟，3m | video P99 4.9s、5xx 46.5%；`context deadline exceeded` 13,944 条；MySQL 连接峰值 94/151，不是连接耗尽 | 多条串行 DB 查询把延迟放大，超过请求 deadline，“只慢不坏”变成大量 5xx，说明应用超时预算不足 |
+|  worker-counters pod-failure | PodChaos 让 worker-counters 全部不可用 2m | Kafka lag 0→1277（6 分区各约 200），KEDA 补起新 worker Pod 继续消费；读接口正常 | 异步解耦成立；pod-failure 只影响注入时已有 Pod，HPA 新建 Pod 不受影响；80 rps 下 lag 信号偏小，需 150 rps 或更久注入 |
