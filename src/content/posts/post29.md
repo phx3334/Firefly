@@ -458,17 +458,17 @@ patches:
       name: vote                 # 定位到base里的vote Deployment
     patch: |-
       - op: replace              # JSON Patch规范：replace/add/remove等
-        path: /spec/replicas
+        path: /spec/replicas     # 覆写vote Deployment yaml配置里面的replicas字段
         value: 1                 # dev环境只要1个副本
 ```
 production 环境换镜像仓库地址（对应 Jenkins 推到 Harbor 的场景），并且引用目录树里的 hpa、configmap、ingress，redis 这类高可用中间件则用 helmCharts 引入：  
 ``` yaml
 # overlays/production/kustomization.yaml
-resources:
-  - ../../base
-  - hpa.yaml                      # 生产特有的自动扩缩容
-  - configmap.yaml                # 生产的数据库地址、正式域名
-  - ingress.yaml                  # 正式域名+HTTPS入口
+resources:     #
+  - ../../base         
+  - hpa.yaml                     
+  - configmap.yaml               
+  - ingress.yaml                  
 
 images:
   - name: dockersamples/examplevotingapp_vote
@@ -484,10 +484,6 @@ helmCharts:                                      # 高可用redis用chart引入�
       auth:
         enabled: false       #关闭redis密码验证
 ```
-部署命令：  
-``` bash
-kubectl apply -k ./overlays/production                   
-```
 ### kustomization.yaml 常用配置
 - `resources`：引用 Manifest 资源，可以是文件、目录或 URL
 - `secretGenerator` / `configMapGenerator`：动态生成 Secret/ConfigMap（内容变更时自动生成新名字，触发引用它的 Pod 滚动更新，这是手写 manifest 做不到的）  
@@ -495,19 +491,18 @@ kubectl apply -k ./overlays/production
 configMapGenerator:
   - name: app-config
     files:
-      - config.properties
+      - config.properties   #config.properties 是key,config.properties文件内容是value。
 secretGenerator:
   - name: db-password
     literals:
-      - password=postgres
+      - password=postgres    #生成的secret里面key是password，value是postgres
 ```
+生成后的资源名会带内容 hash 后缀（如 `app-config-6f8b9c4d7f`），hash 按生成出来的内容计算：配置文件一改 → ConfigMap 名字变 → Deployment 里写的是 `app-config`，kustomize 渲染时自动替换成带 hash 的真名 → Pod 模板变化触发滚动更新，不用手动 `kubectl rollout restart`。前提是 Deployment 引用的是这个生成器产出的名字（手写 ConfigMap 挂 volume 不会自动滚）；名字必须固定时加 `disableNameSuffixHash: true`。
 - `images`：专门覆写镜像的 newTag/newName/digest
 - `patches`：通用字段覆写，采用 JSON Patch 规范（`replace`、`add`、`remove` 等操作）
 - `helmCharts`：引用第三方 Helm Chart，和 helm 混合使用
-### 和helm混合使用
-上一节 production 示例中的 `helmCharts` 就是混合用法：中间件（redis/postgresql）不想手写 manifest，直接引现成的 chart，由 kustomize 统一渲染。要点：  
-- `valuesInline` 相当于 helm 的 `-f`/`--set`，用来覆写 chart 默认值  
-- 命令行要加 `--enable-helm` 才会调用 helm 渲染 chart：  
+- CRD 清单编排：ServiceMonitor / PrometheusRule 这类自定义资源必须在 CRD 就绪后才能 apply。把 CRD 和自定义资源放进同一个 `kustomization.yaml` 的 `resources` 统一 apply——kustomize 内置排序会把CRD注册到集群这一步排在`apply`自定义资源之前；
+
 ### kustomization.yaml 实战应用：从写到上线
 「常用配置」是字段清单，这里把字段组合成一个真实可用的 overlay，并走完"预览 → 比对 → 上线 → 验证"的完整流程。staging 环境的 kustomization.yaml：
 ``` yaml
@@ -539,17 +534,4 @@ kubectl diff -k overlays/staging       # 2. 和集群现状逐字段比对，app
 kubectl apply -k overlays/staging      # 3. 正式下发
 kubectl get deploy,svc -n staging      # 4. 验证：命名空间、vote- 前缀、副本数都应到位
 ```
-要点：
-- **"整批资源统一改"的诉求一律用字段声明**（namespace/namePrefix/replicas/labels），别回 base 里挨个文件改——base 一旦混入环境差异，"通用部分"就名存实亡了。
-- **`labels` 别无脑 `includeSelectors: true`**：标签一旦写进 Deployment 的 selector 就是**不可变字段**，下次改标签 `kubectl apply` 直接报 `field is immutable`；老字段 `commonLabels` 默认把标签全写进 selector 和 Pod 模板，是这个坑的重灾区。
-- **`kubectl diff` 是多环境发布的安全网**：patches 改了副本数却没生效？diff 一眼看出覆写没命中，比 apply 完再排查便宜得多。
 ### kustomize与helm对比
-|          | helm                                   | kustomize                                            |
-| -------- | -------------------------------------- | ---------------------------------------------------- |
-| 覆写方式 | 预先抽取模板变量，只能改暴露出来的变量 | 可改 manifest 任意字段（annotations、labels 等都行） |
-| 学习成本 | 需学 Go template 模板语法              | 无模板语法，会 k8s manifest 就会用                   |
-| 环境管理 | 多份 values 文件                       | base + overlays 目录结构                             |
-| 分发     | 有集中仓库，chart 可打包分发           | 强依赖目录组织，没有集中仓库，生态较少               |
-| API 暴露 | 模板包了一层，细节被隐藏               | 完整暴露 K8s API 细节                                |
-
-**选择建议**：需要把应用打包分发给别人 → helm；需要精细控制 k8s 资源字段、多环境差异管理 → kustomize；两者不冲突，通过 `helmCharts` 字段可以混合使用——这也是很多人生产上的真实用法。
