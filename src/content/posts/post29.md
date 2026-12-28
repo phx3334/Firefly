@@ -501,7 +501,7 @@ secretGenerator:
 - `images`：专门覆写镜像的 newTag/newName/digest
 - `patches`：通用字段覆写，采用 JSON Patch 规范（`replace`、`add`、`remove` 等操作）
 - `helmCharts`：引用第三方 Helm Chart，和 helm 混合使用
-- CRD 清单编排：ServiceMonitor / PrometheusRule 这类自定义资源必须在 CRD 就绪后才能 apply。把 CRD 和自定义资源放进同一个 `kustomization.yaml` 的 `resources` 统一 apply——kustomize 内置排序会把CRD注册到集群这一步排在`apply`自定义资源之前；
+- CRD 清单编排：ServiceMonitor / PrometheusRule 这类自定义资源必须在 CRD 就绪后才能 apply。把 CRD 和自定义资源放进同一个 `kustomization.yaml` 的 `resources` 统一 apply——kustomize 内置排序会把CRD注册到集群这一步排在`apply`自定义资源之前；然后直接`apply`即可，小概率可能会失败，因为CRD注册是异步的，可能还没有成功注册，后续CR的创建就会失败，此时再`apply`一次就行。
 
 ### kustomization.yaml 实战应用：从写到上线
 「常用配置」是字段清单，这里把字段组合成一个真实可用的 overlay，并走完"预览 → 比对 → 上线 → 验证"的完整流程。staging 环境的 kustomization.yaml：
