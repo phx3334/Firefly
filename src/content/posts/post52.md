@@ -432,8 +432,6 @@ Loki/Tempo/Prometheus 的关联只依赖几个稳定标识：
 
 请求：解析 access；缺失/过期时解析 refresh，签发新 access，通过 `new-access-token` / `new-access-expiry` 响应头返回，不回查账号库。
 
-**踩坑：空 token 日志刷屏**：压测不带 token 访问详情接口时，`auth.Getclaims` 对每个请求都打一条 `parse claims error: token is malformed`（一轮 7,649 条）；无 token 或格式错误应直接短路并静默处理（或降为 debug），避免把 Loki 和磁盘刷满。
-
 ### 5.2 响应约定
 
 - 成功：HTTP 200，`code=3`；
