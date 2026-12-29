@@ -268,6 +268,8 @@ logger.Error("kafka message handler failed, committing to avoid stuck partition"
 
 worker 用同一镜像，通过 `APP_WORKER_MODE=counters|transcode|all` 拆分：counters 不连 MinIO，transcode 不连 Redis。
 
+**踩坑：kafka-go 默认批超时 1s**：`kafka.Writer{Async:false}` 同步发送时如果没设 `BatchTimeout`，kafka-go 默认要等 1s 才 flush，表现为 `/api/v1/video/detail` 稳定约 1s 才返回；压测时 Tempo 显示根 span 约 1007ms，而子 span 都在 5ms 内结束，才定位到单条 `WriteMessages` 在等批超时。生产者统一设 `BatchTimeout: 10ms` 后详情延迟回落。
+
 ## 3. 业务代码与基础设施的契约
 
 这一节是 SRE 看业务代码时最该关心的部分：代码里的语义直接决定网格、扩缩容和探针怎么工作。
@@ -285,6 +287,8 @@ worker 用同一镜像，通过 `APP_WORKER_MODE=counters|transcode|all` 拆分�
 一句话：**`apperr` 的业务/系统分类不是代码风格，而是网格治理和 SLO 的输入。**
 
 内部 gRPC 不经过 ingress 的 VirtualService，没有那套 GET 重试；只有客户端代码里的 3s deadline，失败由调用方降级或报错。gRPC 的错误率要看网格层指标，不在 HTTP 的 RED 里。
+
+压测还暴露了重试放大的代价：`attempts=2` 在网关和后端饱和时会把一次超时变成 3 次请求（同一条 trace 出现 3 个 `GET /api/v1/video/list` span），延迟和 DB 压力被放大；生产上重试只应给幂等 GET，并配合重试预算、熔断和入口限流。
 
 ### 3.2 KEDA：扩缩容契约
 
@@ -348,7 +352,7 @@ c.Next()
 span.SetAttributes(attribute.Int("http.status_code", c.Writer.Status()))
 ```
 
-用路由模板而不是真实路径，避免 `video_id` 造成 span/指标基数爆炸。panic 时补 `500 + Error`，但注意生产头采是 **0.3**：约 70% 的 trace（包括错误）在 SDK 就被采样丢弃，尾采的 `errors` 策略只能保留进入 collector 的那 30%。
+用路由模板而不是真实路径，避免 `video_id` 造成 span/指标基数爆炸。panic 时补 `500 + Error`，但注意生产头采是 **0.3**：约 70% 的 trace（包括错误）在 SDK 就被采样丢弃，尾采的 `errors` 策略只能保留进入 collector 的那 30%。同样地，业务失败走 HTTP 200 + `code=4`，如果 span 没有显式置 ERROR 或打稳定属性（如 `result=failed`），尾采会把它当健康链路，最终只保留约 3%；错误日志里的 `trace_id` 因此也大概率在 Tempo 里查不到。
 
 ### 4.3 哪些 span 可以派生 RED
 
@@ -409,6 +413,8 @@ Loki/Tempo/Prometheus 的关联只依赖几个稳定标识：
 | Loki → Tempo | 日志正文 trace_id（Grafana `derivedFields`） |
 | 服务身份 | OTel resource `service.name` → Prometheus `service_name` |
 
+这里有两个实际踩到的口径问题：Tempo 里 `service.name` 是 `video-svc` 等，而 Loki 里是 `service_name=video/user/interaction`，Tempo 的 “Logs for this span” 默认按服务名拼查询会查不到日志，要改成按 `trace_id` 全文检索（见下篇 12.5）；另外 spanmetrics 在 Prometheus 里实际暴露的名字带 connector 前缀，是 `traces_span_metrics_calls_total`、`traces_span_metrics_duration_seconds_bucket`，仪表盘和 SLO 规则按 `calls_total` 查会一直 No data。
+
 日志只把 `level`、`container` 升为 Loki label；`trace_id` 留在正文，避免高基数打爆索引。
 
 ## 5. 双 Token 与响应约定
@@ -425,6 +431,8 @@ Loki/Tempo/Prometheus 的关联只依赖几个稳定标识：
 登录：校验密码 → 签发两种 token → refresh 写 Redis `{prefix}:jwt:{userID}` → Cookie 下发 refresh、响应体返回 access。
 
 请求：解析 access；缺失/过期时解析 refresh，签发新 access，通过 `new-access-token` / `new-access-expiry` 响应头返回，不回查账号库。
+
+**踩坑：空 token 日志刷屏**：压测不带 token 访问详情接口时，`auth.Getclaims` 对每个请求都打一条 `parse claims error: token is malformed`（一轮 7,649 条）；无 token 或格式错误应直接短路并静默处理（或降为 debug），避免把 Loki 和磁盘刷满。
 
 ### 5.2 响应约定
 
@@ -569,11 +577,13 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 
 | SRE 关注点 | 看板/面板 | PromQL |
 |---|---|---|
-| 消费积压 | 中间件看板“Kafka 消费组 lag” | `sum by (consumergroup) (kafka_consumergroup_lag)`；按 `consumergroup` 分四个组，重点盯 `worker-transcode`（阈值 10）和三个计数组（阈值 500，KEDA 同款） |
+| 消费积压 | 中间件看板“Kafka 消费组 lag” | `clamp_min(sum by (consumergroup) (kafka_consumergroup_lag), 0)`；按 `consumergroup` 分四个组，重点盯 `worker-transcode`（阈值 10）和三个计数组（阈值 500，KEDA 同款） |
 | 分区/副本 | 中间件看板“Kafka broker 与分区” | `kafka_brokers`（少于 3 说明有 broker 掉了）、`sum(kafka_topic_partitions)`（应为 4 个 topic 共 24 分区） |
 | 生产健康 | 业务概览“Kafka 发布降级（deferred）” | `sum by (topic) (rate(kafka_publish_total{result="deferred"}[5m]))`；不为 0 就是 Kafka 抖动/进缓冲 |
 | 转码结果 | 业务概览“业务成功率（上传 / 转码）” | `sum(rate(video_transcode_total{result="success"}[5m])) / sum(rate(video_transcode_total[5m]))`；掉下去结合 CPU throttling 和 worker 日志看 |
 | 计数回刷 | 业务概览“计数回刷账龄 P99” | `histogram_quantile(0.99, sum by (le, column) (rate(counter_flush_lag_seconds_bucket[5m])))`；积压大时这个值先涨 |
+
+压测时踩到两个 Kafka 观测坑：一是**单分区热点**——k6 早期固定 `VIDEO_ID=1`，播放量事件按 video_id 哈希全进 partition 4（HW 348,839、lag 207,088），其余 5 个分区几乎为 0，`worker-counters` 扩到 6 副本也只有 1 个在消费；这不是 KEDA 或容量问题，而是热点 key（生产爆款视频同样会遇到），测试侧改用 `VIDEO_ID_POOL=1-201` 后 6 个分区 lag 均匀，生产侧需要生产端本地聚合批量发送或 partition key 加随机桶。二是 **kafka-exporter 的 lag 会出现负值**（-2～-21）：HW 和 committed offset 来自两次独立查询，高吞吐时 consumer 在两次请求之间又提交了新 offset，就出现“HW 取旧值 < committed 取新值”；围绕 0 的小幅负值属正常噪声，看板和告警统一 `clamp_min(..., 0)`，告警只看持续正 lag（如 `max_over_time(clamp_min(sum by (consumergroup) (kafka_consumergroup_lag), 0)[5m:]) > 1000`）。
 
 两点边界要知道：
 
@@ -655,7 +665,7 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 
 | 场景 | 代码行为 | SRE 该看什么 |
 |---|---|---|
-| video → MySQL 延迟 200ms | 接口变慢但不报错；DB span 变长 | P99、Tempo 的 SQL span |
+| video → MySQL 延迟 200ms（NetworkChaos，3m） | video P99 4.9s、5xx 46.5%，日志出现 13,944 条 `context deadline exceeded`：多条串行 DB 查询把 200ms 放大并超过请求 deadline，不是“只慢不坏” | P99、5xx、Tempo 慢 SQL span；确认 8.1 的请求总预算已生效 |
 | worker-counters 全体不可用 2m | 点赞/播放接口仍 200，lag 上涨，KEDA 扩容 | Kafka lag、`counter_flush_lag_seconds`；注意 pending 少算 |
 | video CPU 压到 90% | CPU 70% 触发扩容，P99 先升后落 | HPA 副本数 |
 | web Pod 被强杀 | 短暂 503/连接重置，新 Pod 自愈 | 入口错误率尖峰、restart 次数 |
@@ -673,14 +683,14 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 | 超时类型 | 起止范围 | 当前值/问题 | 处理方式 |
 |---|---|---|---|
 | 网关（Ingress） | 网关收到客户端请求 → 返回响应或断开上游 | 普通接口 30s、上传 1800s；GET 配 `attempts=2、perTry=5s`（天然幂等） | 对外防护，不是业务 SLO 目标；超时返回 504，业务若没正确传 ctx 仍可能继续执行 |
-| 业务 Context | 单请求业务逻辑内部 | 视频详情未设总 deadline，3 个串行 gRPC 各 3s，最坏 9s | 在 logic 入口加总预算；子调用更长的 timeout 会被父 ctx 截断，`context.WithoutCancel` 会切断取消链（如 singleflight 缓存回填） |
+| 业务 Context | 单请求业务逻辑内部 | 视频详情未设总 deadline，3 个串行 gRPC 各 3s，叠加串行 DB 查询，最坏 9s+；混沌注入 video→MySQL 200ms 延迟实测 5xx 46.5% | 在 logic 入口加总预算；子调用更长的 timeout 会被父 ctx 截断，`context.WithoutCancel` 会切断取消链（如 singleflight 缓存回填） |
 | 停机（K8s） | SIGTERM → SIGKILL 的等待窗口 | 应用最坏 30s+10s+5s=45s，K8s 默认 `terminationGracePeriodSeconds=30s`，收尾会被截断 | service/worker 的 Pod spec 调到 60s（位置见 1.4）；只影响优雅退出，节点宕机不会触发 |
 
 停机顺序、应用侧预算和 `terminationGracePeriodSeconds: 60` 的修改位置见 1.4，这里不再重复。下面展开最需要改的业务超时。
 
 #### 视频详情的整体 deadline
 
-当前详情会串行调 `GetUser`、`GetVideoUserState`、`IsFollowing`，每个 3s；没有整体 deadline，最坏 9s，入口 30s 只是最后兜底。入口 30s 不能当业务目标，P99 会被这三个串行调用拖死。
+当前详情会串行调 `GetUser`、`GetVideoUserState`、`IsFollowing`，每个 3s；没有整体 deadline，最坏 9s，入口 30s 只是最后兜底。入口 30s 不能当业务目标，P99 会被这三个串行调用拖死。这里不只是 gRPC 的问题：混沌给 video→MySQL 注入 200ms 延迟后，多条串行 DB 查询同样会叠加并超过 deadline，把“只慢不坏”变成 46.5% 的 5xx（见 7.1）；logic 内部必须有总预算，否则任何一层变慢都会把请求拖成系统错误。
 
 在 logic 入口加一个总预算，例如 1s：
 

@@ -746,7 +746,7 @@ spec:
 
 **门禁在构建之前**：`backend-ci` 依次执行 `go vet ./...`、`go build ./...`、`go test ./...`，`frontend-ci` 执行 `npm ci`、`npm run lint`、`npm run build`，任一失败后续 Task 不会启动，镜像也就不会进 Harbor。因为 Tekton step 以非 root 运行，而 clone step 以 UID 65532 检出源码，`go build` 读取工作目录里的 `.git` 时会因属主不一致报 `dubious ownership` 并失败，因此设置 `GOFLAGS=-buildvcs=false` 跳过 VCS 信息读取；镜像 tag 已经能标识 commit。
 
-**最后一步：把新 tag 写回 GitOps 仓库**：`update-gitops` 是 Tekton 和 ArgoCD 的衔接点，它只改 manifest 仓库里的一个文件 `apps/micro-bl/values-prod.yaml`，把 `images.tag` 改成这次构建的 commit SHA。
+**最后一步：把新 tag 写回 GitOps 仓库**：`update-gitops` 是 Tekton 和 ArgoCD 的衔接点，它只改 manifest 仓库里的一个文件 `apps/micro-bl/values-prod.yaml`，把 `images.tag` 改成这次构建的 commit SHA。clone 出来的 `repo/` 属主是 root，yq 镜像默认非 root，直接 `yq -i` 会报 `permission denied`，所以 clone step 最后要 `chmod -R a+rwX repo`。
 
 ```yaml
 # cicd/tekton/tasks/update-gitops.yaml 的 update step（节选）
@@ -1381,6 +1381,11 @@ MySQL、Redis、Kafka、MinIO 的证书都由同一个 `ClusterIssuer micro-bl-c
 
 Prometheus 抓取分两类：MySQL、Redis 由 bitnami chart 的 exporter sidecar暴露指标并自动生成 ServiceMonitor；Kafka 同时抓 chart 内置 JMX exporter 和独立的 `kafka-exporter`；MinIO 不用 exporter，直接抓服务端 9000 端口的 `/minio/v2/metrics/cluster`，ServiceMonitor 配 `scheme: https`、`tlsConfig.ca` 引用 `internal-ca`、`serverName: minio.middleware`。Tempo 则通过 S3 兼容接口连 MinIO（`minio.middleware:9000`），用 `tempo-s3` Secret 里的凭据和 `internal-ca` 校验 TLS，把 trace 数据写到 MinIO 的 bucket 里。
 
+中间件配置里踩过几个不报错、只表现为连不上或起不来的坑：
+
+- `mysql` chart 14.0.3 的证书字段是 `tls.existingSecret`，误写成 `certificatesSecret` 时 chart 不报错，而是静默回退到自签的 `mysql-crt`（CN=mysql-ca，SAN 里还有 `%!s(MISSING)`），客户端按 `mysql.middleware` 校验必然失败；改对键后 `helm upgrade` 让 STS 重新挂载 `mysql-tls`。
+- `minio-ca` Secret 除了 `ca.crt` 还要有 `tls.crt`，chart 两个都会挂，缺了会报 `MountVolume.SetUp failed`。
+
 ### 11.2 外部证书：Let's Encrypt 通配符
 
 外部证书只用于域名入口，和内部 CA 完全独立。核心对象是一个 `Certificate`：
@@ -1536,6 +1541,8 @@ Prometheus 是“拉”模型，但业务指标不是直接从业务 Pod 拉的�
 | `_count` | histogram 观测次数 | `duration_seconds_count` |
 | 无后缀 | Gauge 类型或 recording rule 指标 | `slo:upload:ratio1h`（recording rule 用冒号命名风格） |
 
+注意 collector 实际暴露的指标名带 connector 前缀：是 `traces_span_metrics_calls_total`、`traces_span_metrics_duration_seconds_bucket`，不是 `calls_total` / `duration_seconds_bucket`。项目的 `micro-bl 概览` 面板和 `prometheusrule-slo.yaml` 曾因按裸名查询一直是 No data，需要按带前缀的指标名查询（或统一给查询补前缀），否则 SLO 规则不产出数据。
+
 #### 中间件、网格、集群指标
 
 这些不走 collector 推送，都是 Prometheus 通过 ServiceMonitor/PodMonitor 直接拉 `/metrics`：
@@ -1544,6 +1551,8 @@ Prometheus 是“拉”模型，但业务指标不是直接从业务 Pod 拉的�
 
 MySQL、Redis、Kafka、MinIO 的 exporter 和抓取配置已在 11.1 中间件证书部分列出，这里不再重复。
 
+一个采集语义坑：kafka-exporter 的 `kafka_consumergroup_lag` 在压测期间会偶发负值（-2～-21）。lag 是“分区 HW − 消费组已提交 offset”，真实值不可能为负；但 exporter 的 HW 和 committed offset 来自两次独立请求、不是同一时刻快照，高吞吐时 consumer 在两次请求之间又提交了新 offset，就出现 HW 取旧值 < committed 取新值。围绕 0 小幅抖动且没有持续上升的正 lag 属正常噪声，看板和告警统一 `clamp_min` 归零（`clamp_min(sum by (consumergroup) (kafka_consumergroup_lag), 0)`），告警只看持续正 lag（`max_over_time(clamp_min(sum by (consumergroup) (kafka_consumergroup_lag), 0)[5m:]) > 1000`）。
+
 **网格**
 
 业务 Pod 注入 sidecar 后，入站和出站流量都经过 Envoy 代理（由 iptables 重定向）。Envoy 处理每个 HTTP/gRPC 请求时，内置的 `istio_stats` filter 会自动记录请求数、响应码、gRPC 状态码和请求耗时等；同时需要显式设置 `enablePrometheusMerge: false`，避免 Envoy 暴露的指标和业务 Pod 的 `/metrics` 合并到同一个端口输出——业务指标是走 otel-collector 的。
@@ -1551,6 +1560,8 @@ MySQL、Redis、Kafka、MinIO 的 exporter 和抓取配置已在 11.1 中间件�
 - `podmonitor-istio.yaml` 用 PodMonitor 抓每个注入 sidecar 的业务 Pod（标签 `security.istio.io/tlsMode: istio`），端口 `http-envoy-prom`（容器里的 Envoy 暴露的端口）、路径 `/stats/prometheus`（Envoy 导出 Prometheus 格式统计指标的接口）；
 - ingressgateway 单独一个 PodMonitor（入口 QPS 和限流 429 指标）；
 - Prometheus 抓取 `/stats/prometheus` 时，通过 `metricRelabelings` 只保留 `istio_requests_total`（按 reporter/source/destination/response_code 统计服务间请求量和 gRPC 状态码错误率）和 `istio_request_duration_milliseconds_bucket`（服务间调用延迟）两条，其余几百条 Envoy stats 丢弃以节省存储。
+
+这里踩过两次 `istio_requests_total` No data：一是 Istio 1.18+ 依赖 `meshConfig.defaultProviders` 显式列出 `metrics`，只写 `tracing` 时 sidecar 不会挂 `istio_stats` filter，`/stats/prometheus` 只有 `envoy_*`（在 `values-istiod.yaml` 补 `metrics: [prometheus]` 并 `helm upgrade istiod`）；二是查询标签是 `destination_workload_namespace`，写成 `namespace` 匹配不到。
 
 **集群**：
 kube-prometheus-stack 自带抓取：node-exporter（节点 CPU/内存/磁盘/网络）、kubelet + cAdvisor（Pod/容器 CPU、内存、重启、探针）、kube-state-metrics（Deployment/StatefulSet/Pod 的期望副本 vs 就绪副本、状态、重启次数）、apiserver/etcd/CoreDNS 等控制面指标；
@@ -1892,16 +1903,20 @@ receivers:
 
    日志行带 `trace_id`（如访问日志）就会显示 `TraceID` 按钮，点一下打开 Tempo 里对应 trace；没有 `trace_id` 的日志不显示跳转。
 
-2. **Tempo → Loki（trace 跳日志）**：Tempo 数据源配 `tracesToLogsV2`，在 trace 详情里点“Logs for this span”会按 `trace_id` 去 Loki 查该链路的日志：
+2. **Tempo → Loki（trace 跳日志）**：Tempo 数据源配 `tracesToLogsV2`，在 trace 详情里点“Logs for this span”按 `trace_id` 去 Loki 查该链路的日志。这里有个服务名不一致的坑：Loki 里是 `service_name=video/user/interaction`，Tempo 里是 `video-svc` 等，默认生成的 `{service_name="video-svc"}` 必然查不到；改成按 `trace_id` 全文检索，并确认 `customQuery: true`（只写 query 不打开 customQuery 不生效）：
 
    ```yaml
    # datasources.yaml（Tempo 数据源节选）
    jsonData:
      tracesToLogsV2:
        datasourceUid: loki
-       filterByTraceID: true
+       filterByTraceID: false
        filterBySpanID: false
+       customQuery: true
+       query: '{service_name=~".+"} |= "${__trace.traceId}"'
    ```
+
+   日志正文里的 `trace_id` 是 32 位十六进制字符，长度不对（例如曾出现的 33 位）同样全文查不到。
 
 3. **Tempo → Prometheus（trace 跳指标 / 服务地图）**：Tempo 数据源配 `tracesToMetrics`、`serviceMap`、`nodeGraph`，在 trace 里可以从 span 跳到同一服务的指标，或看基于指标生成的服务拓扑：
 
@@ -1919,7 +1934,14 @@ receivers:
 4. **Prometheus → Tempo（指标点跳 trace）**：靠 exemplar 实现，需要三处配合：
    - collector 的 `spanmetrics` 开启 `exemplars.enabled: true`，派生 `calls_total`/`duration_seconds` 时把 span 的 `trace_id` 附在数据点上；
    - Prometheus 开启 `enableFeatures: [exemplar-storage]`，否则 exemplar 被丢弃；exemplar 存在 Pod 内存中，重启会丢失，数据量大时要额外持久化到对象存储。
-   - Grafana 查询 Prometheus 指标时在面板/查询选项里显示 exemplar，点数据点上的 exemplar 标记即可拿到 `trace_id` 跳 Tempo（数据源里可通过 `exemplarTraceIdDestinations` 把 trace_id 映射到 `uid: tempo` 实现点击直达）。
+   - Grafana 查询 Prometheus 指标时在面板/查询选项里显示 exemplar，点数据点上的 exemplar 标记即可拿到 `trace_id` 跳 Tempo；项目 `datasources.yaml` 的 Prometheus 数据源一开始缺 `exemplarTraceIdDestinations`（要放在 `jsonData` 下），补上并重启 Grafana 后才能点击直达：
+
+     ```yaml
+     jsonData:
+       exemplarTraceIdDestinations:
+         - name: trace_id
+           datasourceUid: tempo
+     ```
 
 ### 12.6 指标长期存储与查询路径
 
@@ -2088,6 +2110,7 @@ Chart values.yaml（默认）
 | 使用方 | 业务服务读写 `micro-bl` 桶；Tempo 通过 S3 接口写 `tempo-prod` 桶，凭据 `tempo-s3`、TLS 走内部 CA |
 | 持久化边界 | 数据最终落在 MinIO 所在的 local-path PVC 上；MinIO Pod 重建/重调度到另一节点时受本地卷绑定影响；生产可换阿里云 OSS 或分布式 MinIO + 云盘 |
 
+**`terraform destroy` 不会删掉 CSI 动态云盘**：MySQL 的 PVC 经 `alicloud-disk-essd` 动态创建的云盘不在 Terraform state 里；StorageClass 虽然 `reclaimPolicy: Delete`，但删盘是 CSI Controller 在 PV 删除时执行的，destroy 直接把集群删了，PVC/PV 没走正常删除流程，云盘会继续计费
 ### 13.4 环境变量与凭据管理
 
 项目里环境变量按“敏感/非敏感、是否由 Helm 渲染、是否进仓库”分成几种定义方式：
