@@ -51,11 +51,10 @@ lang: '中文'
 
 ### OIDC：把认证交给外部 IdP
 
-OIDC（OpenID Connect）是基于 OAuth2 的身份认证协议，一句话：**apiserver 不存密码，把"验证你是谁"交给外部身份提供商（IdP，如 Keycloak、Dex、企业 SSO），验证通过后拿一份 JWT 格式的 id_token 当凭证。**
+OIDC是基于 OAuth2 的身份认证协议，一句话：**apiserver 不存密码，把"验证你是谁"交给外部身份提供商（IdP），验证通过后拿一份 JWT 格式的 id_token 当凭证。**
 
-- 流程：浏览器登录 IdP → IdP 签发 id_token（内含用户名、组等声明）→ kubectl 请求头带上 `Authorization: Bearer <id_token>` → apiserver 用 IdP 的公钥验签，把 claims 里的字段映射成用户名和组，交给 RBAC
-- apiserver 侧配几个参数即可：`--oidc-issuer-url`、`--oidc-client-id`、`--oidc-username-claim`、`--oidc-groups-claim`；日常用 `kubectl oidc-login get-token` 走浏览器登录拿 token
-- 同一个机制还有第二个用途：集群签发的 SA token 本身也是 OIDC 格式的 JWT，云 STS 信任集群的 OIDC issuer 后，Pod 就能用它直接换临时凭证（Secret 管理章的 RRSA/IRSA 走的就是这条链路）
+流程：浏览器登录 IdP → IdP 签发 id_token（内含用户名、组等声明）→ kubectl 请求头带上 `Authorization: Bearer <id_token>` → apiserver 用 IdP 的公
+钥验签，把 claims 里的字段映射成用户名和组，交给 RBAC
 
 ### ServiceAccount：集群内程序的身份
 
@@ -421,18 +420,31 @@ spec:
 | **ESO**（External Secrets Operator） | K8s Operator，提供两个 CRD：`SecretStore / ClusterSecretStore` 描述"怎么连外部密钥服务"（provider、地址、认证），`ExternalSecret` 描述"要哪些 key、同步成哪个 K8s Secret、多久刷新一次"；控制器定时拉取并写入普通 Secret | 同步器（对外部只读） |
 | **Reloader** | 监听 Secret/ConfigMap 变更，给引用它的 Deployment 打注解触发滚动重启 | 让新值真正生效 |
 
-### 云 IAM/RAM 与 STS
+### 云 IAM与 STS
+```
+主账号（云账号根身份，全权限，不直接给程序用）
+  ├─ RAM 用户 ── 加入 ──→ RAM 用户组（组的策略，组内用户自动继承）
+  │     └─ 自己的策略（用户级授权）
+  ├─ 权限策略 Policy ── 绑定 ──→ 用户 / 用户组 / 角色
+  └─ RAM 角色（虚拟身份，无固定密钥）
+        ├─ 信任策略：允许谁来扮演
+        └─ 权限策略：扮演后能对云资源做什么
+              ▲
+              │ STS AssumeRole 换临时凭证
+        调用方（RAM 用户 / Pod 的 SA 经 OIDC）
+```
 
 云上的 KMS 凭据管家不是随便能读的，访问控制靠云厂商自己的 IAM 体系（阿里云叫 RAM），管的是"哪个云身份能对哪些云资源做什么操作"，和 K8s 的 RBAC 是两套互不相干的系统。
 
-- **RAM 用户**：云账号下的长期身份，带一对固定的 AK/SK。权限策略（Policy）绑在用户或组上，AK/SK 不过期——写进 Secret 或配置文件就一直有效，泄露了很难发现
-- **STS（Security Token Service）**：临时凭证服务。用长期凭证或免密钥方式调用 AssumeRole 扮演某个角色，换回临时 AK + SK + SecurityToken，有效期通常几十分钟到几小时，到期自动失效，不用手工吊销
-- **两者怎么配合**：真正的业务权限绑在角色上，RAM 用户只留最小权限（比如只能扮演指定角色）。程序拿 STS 换来的临时凭证去访问 KMS
+### Pod 怎么拿到云上的身份：有 OIDC 和无 OIDC
 
-K8s 里的两种接法：
+Pod 要读云上 KMS 凭据管家的密钥，得先有云身份。和 IAM、STS 的配合分两种做法。
 
-- **免密钥（推荐）**：集群开启 OIDC 后，Pod 用挂载的 SA token 直接向云 STS 换临时凭证（阿里云叫 RRSA，AWS 叫 IRSA），ESO 控制器和云厂商组件都走这条路——集群里一个 AK/SK 都不用存
-- **退而求其次**：没有 OIDC 时，把 RAM 用户的 AK/SK 放进 Secret，程序启动后自己调 STS 换临时凭证，长期凭证只用于换票，权限收窄到只能扮演角色并定期轮换
+**无 OIDC：IAM 发一把长期钥匙。** 在阿里云建一个 RAM 用户、绑好权限策略、生成 AccessKey，把 AK/SK 存进 K8s Secret 注入 Pod，Pod 直接拿它调云 API；也可以再用这把 AK 调 STS AssumeRole 换临时凭证，但源头还是长期 AK。IAM 认的是这个 RAM 用户，和 K8s 里的 SA、Pod 没有任何绑定——权限跟着钥匙走，集群里谁能读到这个 Secret 谁就有权限，轮换靠人
+
+**有 OIDC：IAM 认 SA 的身份，STS 现发临时凭证。** 把集群 apiserver 的 OIDC issuer 登记进 IAM，再建一个 RAM 角色，信任策略里用 `oidc:sub` 把可扮演者锁到某个 namespace 的某个 SA（写法就是 RBAC 里的 `system:serviceaccount:<ns>:<sa>`）；K8s 侧给 SA 关联这个角色，Pod 拿 apiserver 签的 projected token 调 STS 的 AssumeRoleWithWebIdentity，换回一小时左右的临时 AK/SK/SecurityToken，SDK 自动续期。IAM 只管"哪个 SA 允许扮演哪个角色"，STS 负责把身份换成临时凭证，云上叫法不同（EKS 叫 IRSA、ACK 叫 RRSA），原理一样。
+
+**好处**：集群里不存长期密钥，凭证泄露也会自动过期；轮换由 SDK 无感完成；权限绑到 SA，一个工作负载一个角色，能读 Secret 的 Pod 不会顺带拿到云权限；云上审计能追到具体 SA，和 K8s 侧对得上。一句话，无 OIDC 是发一把长期钥匙，有 OIDC 是让 Pod 拿身份去换临时票——和前面 Vault 用 SA token 换 Vault token 是同一个思路。
 
 ### 一条完整的链路
 
