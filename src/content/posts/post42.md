@@ -1,14 +1,13 @@
 ---
-title: k8s多用户和认证权限管理
+title: k8s用户认证权限管理和secret管理
 published: 2026-10-20T20:11:23+08:00
-description: 学习RBAC相关的资源定义和应用场景,以及k8s认证体系
+description: k8s 认证体系、RBAC 权限模型与实战、Secret 管理（Vault/KMS + External Secrets Operator），以及公有云 IAM（RAM/CAM/IAM）与 K8s 的衔接
 image: './images/a42.avif'
 tags: [k8s]
 category: '计算机技术'
 draft: false
 lang: '中文'
 ---
-
 
 
 ## 解决了什么问题
@@ -40,7 +39,7 @@ lang: '中文'
 
 ## k8s认证体系
 
-认证回答"你是谁"，授权（RBAC，下一章）回答"你能干什么"。一条请求进入 apiserver 的处理顺序是：**认证（确认用户名+组）→ 授权（RBAC 判定）→ 准入控制**（LimitRange 和 ResourceQuota 的校验就在这层）。本节展开讲认证层怎么把一个请求变成"某个用户/组"——产出的这些字符串，就是下一章 RBAC 里 User/Group 主体的来源。
+认证回答"你是谁"，授权回答"你能干什么"。一条请求进入 apiserver 的处理顺序是：**认证（确认用户名+组）→ 授权（RBAC 判定）→ 准入控制**（LimitRange 和 ResourceQuota 的校验就在这层）。本节展开讲认证层怎么把一个请求变成"某个用户/组"——产出的这些字符串，就是下一章 RBAC 里 User/Group 主体的来源。
 
 两个前提：
 
@@ -50,29 +49,13 @@ lang: '中文'
 ### CA 信任体系
 请看[CA 信任体系](https://phx-blog.online/posts/post20/?kw=k8s&blk=b-8f6a6db7ba#cert-manager%E8%87%AA%E5%8A%A8%E5%8C%96%E8%AF%81%E4%B9%A6%E7%9A%84%E7%AC%AC%E4%B8%89%E6%96%B9%E6%8E%A7%E5%88%B6%E5%99%A8)
 
-### OIDC（对接企业统一登录）
+### OIDC：把认证交给外部 IdP
 
-大规模多用户场景的主流方案：账号、密码、组全都留在企业统一登录系统里，集群只负责验 token。先把三个名词捋清楚：
+OIDC（OpenID Connect）是基于 OAuth2 的身份认证协议，一句话：**apiserver 不存密码，把"验证你是谁"交给外部身份提供商（IdP，如 Keycloak、Dex、企业 SSO），验证通过后拿一份 JWT 格式的 id_token 当凭证。**
 
-- **OIDC（OpenID Connect）**：在 OAuth 2.0 之上定义的一层身份协议。OAuth 2.0 解决"授权"，OIDC 补上了"你是谁"——登录成功后 IdP 会签发一个 id_token，里面带着用户身份
-- **IdP（Identity Provider）**：身份提供方，即企业统一登录系统（Keycloak、Azure AD、Okta、各类 SSO），负责验证账号密码并签发 token
-- **JWT**：id_token 的格式，三段式结构 `header.payload.signature`，payload 里是 claims（一组键值对：用户名、组、过期时间等），signature 由 IdP 私钥签名——任何篡改都会导致验签失败
-
-下面用一个真实生产场景，把新同事 alice 从入职到用上集群的完整过程走一遍。
-
-**第一步：管理员一次性接好 IdP。** 集群上线时运维在 apiserver 配三个参数完成对接：`--oidc-issuer-url` 指向 IdP 地址；`--oidc-client-id` 校验 jwt里面claim里面aud字段，确认 token 是签给"K8s 集群"这个应用而不是别的系统；`--oidc-username-claim` / `--oidc-groups-claim` 指定从哪个 claim 取用户名（常用 email）和组（常用 groups）。再给全员发一份 kubeconfig 模板（企业一般放在自己的仓库里面供下载，或者入职时直接发给个人）——user 段不装任何长期凭证，只配 exec 插件（如 kubelogin），作用就是"执行 kubectl 时自动去 IdP 登录拿 token、过期自动刷新"。最后 RBAC 按组绑定：`kubectl create rolebinding dev-team-edit --clusterrole=edit --group=dev-team`。至此集群侧的活全部干完，管理员不知道、也不需要知道将来会有哪些用户。
-
-**第二步：alice 入职（发生在 IdP，集群毫无感知）。** IT 在企业统一登录系统里给 alice 建账号、拉进 dev-team 组——入职流程的常规操作，K8s 管理员全程无感。这一步就是 alice 在生产环境的"创建"：用户的创建发生在 IdP，集群里从来没有 kubectl create user 这个动作。
-
-**第三步：第一次用集群（关联建立的瞬间）。** alice 拿到 kubeconfig 模板，敲下 kubectl get pods：exec 插件弹开浏览器跳到 IdP 登录页 → 输入企业账号密码 → IdP 验证通过，签发带 alice 和 dev-team 信息的 id_token → kubectl 把它放进 Authorization: Bearer 请求头发往 apiserver → apiserver 用 IdP 公开的 JWKS 公钥验签，再核对 jwt的claims里面的iss、aud字段和过期时间 → 从 claim 取出用户名和组，认证层产出 alice + [dev-team, system:authenticated] → RBAC 拿 dev-team 匹配到 dev-team-edit 的 Binding → 放行。
-
-**第四步：alice 离职（集群侧零操作）。** IdP 禁用账号，token 从此签不出来，集群访问自动终止；RBAC 里的组绑定原样不动，只是组里少了个人。
-
-### Webhook Token（委托外部认证）
-
-认证逻辑外包：apiserver 收到 token 后不自己判断，而是组装一个 TokenReview 请求 POST 给配置好的外部认证服务，由外部服务返回"这是谁、属于哪些组"。
-
-适合认证规则需要自定义的场景——比如公司有自建账号中心，认证要查内部数据库。公有云厂商把自家 IAM 接进托管集群，用的也是 webhook。
+- 流程：浏览器登录 IdP → IdP 签发 id_token（内含用户名、组等声明）→ kubectl 请求头带上 `Authorization: Bearer <id_token>` → apiserver 用 IdP 的公钥验签，把 claims 里的字段映射成用户名和组，交给 RBAC
+- apiserver 侧配几个参数即可：`--oidc-issuer-url`、`--oidc-client-id`、`--oidc-username-claim`、`--oidc-groups-claim`；日常用 `kubectl oidc-login get-token` 走浏览器登录拿 token
+- 同一个机制还有第二个用途：集群签发的 SA token 本身也是 OIDC 格式的 JWT，云 STS 信任集群的 OIDC issuer 后，Pod 就能用它直接换临时凭证（Secret 管理章的 RRSA/IRSA 走的就是这条链路）
 
 ### ServiceAccount：集群内程序的身份
 
@@ -420,3 +403,103 @@ spec:
 为什么必须绑：流水线 Pod 不指定 serviceAccountName 就用 default，而 default 没绑任何角色，程序调 API 全是 403——认证章说的"程序默认无权限、要干活先绑定"就在这里落地。绑定之后，Pod 挂载的 token 认证出 system:serviceaccount:ci:jenkins，字符串匹配命中 subjects 里的 SA 条目，kubectl apply 才能跑通。给程序授权和给人授权用的是同一套 Role + Binding，差别只在主体填 ServiceAccount 还是 User/Group。
 
 五个场景合起来就是 RBAC 日常工作的全部套路：**先用最小权限定义角色（内置或自定义），再用 Binding 圈定主体和范围**。人的身份靠认证体系换来的用户名+组，程序的身份靠 SA，授权逻辑完全一致。
+
+## Secret 管理：从手工创建到外部密钥服务
+
+**现状：值不进仓库 + 手工创建 Secret。** 仓库里只有引用（`existingSecret` / `envFrom.secretRef`），真实值由管理员部署时用 `kubectl create secret` 手工灌进去。数据量小的时候完全够用，规模一大问题就冒出来：
+
+- **轮换靠人**：改一个数据库密码要在每个集群、每个 namespace 重复 create，容易漏
+- **没有单一可信源**：多套环境各自一份，谁是最新说不清
+- **K8s Secret 只是 base64 编码，不是加密**：etcd 没开静态加密时就是明文
+
+### 几个组件分别是什么
+
+| 组件 | 是什么 | 在链路里的角色 |
+|---|---|---|
+| **Vault** | 自建密钥管理系统：KV 存密钥、PKI 签证书、数据库/云账号动态凭证（按需签发短期租约）、加密即服务；自带 policy 策略、多种认证方式（K8s 认证用 SA token 换 Vault token）、审计日志 | 密钥的"源头"（自建） |
+| **云厂商 KMS 凭据管家** | 阿里云 KMS 凭据管家、AWS Secrets Manager、Azure Key Vault、GCP Secret Manager 这类托管服务：存密钥/凭据、与云 IAM 打通、访问进云审计 | 密钥的"源头"（托管） |
+| **ESO**（External Secrets Operator） | K8s Operator，提供两个 CRD：`SecretStore / ClusterSecretStore` 描述"怎么连外部密钥服务"（provider、地址、认证），`ExternalSecret` 描述"要哪些 key、同步成哪个 K8s Secret、多久刷新一次"；控制器定时拉取并写入普通 Secret | 同步器（对外部只读） |
+| **Reloader** | 监听 Secret/ConfigMap 变更，给引用它的 Deployment 打注解触发滚动重启 | 让新值真正生效 |
+
+### 云 IAM/RAM 与 STS
+
+云上的 KMS 凭据管家不是随便能读的，访问控制靠云厂商自己的 IAM 体系（阿里云叫 RAM），管的是"哪个云身份能对哪些云资源做什么操作"，和 K8s 的 RBAC 是两套互不相干的系统。
+
+- **RAM 用户**：云账号下的长期身份，带一对固定的 AK/SK。权限策略（Policy）绑在用户或组上，AK/SK 不过期——写进 Secret 或配置文件就一直有效，泄露了很难发现
+- **STS（Security Token Service）**：临时凭证服务。用长期凭证或免密钥方式调用 AssumeRole 扮演某个角色，换回临时 AK + SK + SecurityToken，有效期通常几十分钟到几小时，到期自动失效，不用手工吊销
+- **两者怎么配合**：真正的业务权限绑在角色上，RAM 用户只留最小权限（比如只能扮演指定角色）。程序拿 STS 换来的临时凭证去访问 KMS
+
+K8s 里的两种接法：
+
+- **免密钥（推荐）**：集群开启 OIDC 后，Pod 用挂载的 SA token 直接向云 STS 换临时凭证（阿里云叫 RRSA，AWS 叫 IRSA），ESO 控制器和云厂商组件都走这条路——集群里一个 AK/SK 都不用存
+- **退而求其次**：没有 OIDC 时，把 RAM 用户的 AK/SK 放进 Secret，程序启动后自己调 STS 换临时凭证，长期凭证只用于换票，权限收窄到只能扮演角色并定期轮换
+
+### 一条完整的链路
+
+```text
+Git 仓库（只有引用，没有值）
+  ├─ ExternalSecret：要 vault 里 prod/db 的 password，同步成 Secret app-db-secret
+  └─ ArgoCD 同步到集群
+        ▼
+ESO 控制器（对外部密钥服务只有只读权限：
+  Vault 走 K8s Auth 用 SA token 换 token，云上走 IAM/IRSA）
+  按 refreshInterval 定时拉取
+        ▼
+写入普通 K8s Secret（app-db-secret）
+        ▼
+业务 Pod：existingSecret / envFrom.secretRef 引用方式完全不变
+        ▼
+轮换：在 Vault / 凭据管家里改一次 → ESO 下次同步拿到新值
+      → Reloader 发现 Secret 变了，滚动重启 Pod 让新值生效
+```
+
+### 配置长什么样
+
+```yaml
+apiVersion: external-secrets.io/v1beta1
+kind: ClusterSecretStore
+metadata:
+  name: vault-backend
+spec:
+  provider:
+    vault:
+      server: https://vault.example.com:8200
+      path: secret
+      version: v2
+      auth:
+        kubernetes:
+          mountPath: kubernetes
+          role: eso-read
+          serviceAccountRef:
+            name: external-secrets
+            namespace: external-secrets
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: app-db
+  namespace: prod
+spec:
+  refreshInterval: 1h              # 多久同步一次
+  secretStoreRef:
+    name: vault-backend
+    kind: ClusterSecretStore
+  target:
+    name: app-db-secret            # 同步出来的 K8s Secret 名
+    creationPolicy: Owner
+  data:
+    - secretKey: password
+      remoteRef:
+        key: prod/db
+        property: password
+```
+
+业务 chart 不用改：原来 `existingSecret: app-db-secret` 或 `envFrom.secretRef.name: app-db-secret`，ESO 同步出来的 Secret 名字对上就行。
+
+### 这样做的好处
+
+- **仓库里永远没有密钥值**：Git 只留引用路径，仓库泄露、PR 被翻都不泄密
+- **单一可信源**：多集群、多环境都从同一个 Vault / KMS 拉，改一处全同步，不再手工复制
+- **轮换与吊销集中**：密钥服务里改一次或禁用旧版本，所有集群按 refreshInterval 跟上；Vault 还能发短期动态凭证（数据库账号几小时过期），把长期静态密码干掉
+- **权限与审计分离**：谁能读哪个 key 由 Vault policy / 云 IAM 控制，每次读取有审计日志；ESO 只需要只读权限，集群内角色再大也拿不到源头的值
+- **K8s 侧无缝**：产物还是普通 Secret，现有 chart、RBAC、Pod 引用都不用动
