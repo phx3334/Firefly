@@ -9,13 +9,7 @@ draft: false
 lang: '中文'
 ---
 
-
-
-> **阅读分级**（按 SRE / 云原生运维视角标注）  
-> **【必掌握】** 面试会问、生产上会直接用，要能讲清机制和参数  
-> **【够用】** 知道结论与取舍即可，不必记细节  
-> **【了解】** 原理科普，用于建立直觉，面试不会深挖  
-
+  
 | 分级 | 章节 |
 | --- | --- |
 | 【必掌握】 | 整体架构、吞吐量优化、KRaft、Partition 与 offset、ISR/acks、两层选举、消息可靠、消息顺序、消费者故障、分区数、Rebalance 调优、安全基线、生产运维视角 |
@@ -255,6 +249,9 @@ Kafka 自身没有 Prometheus 端点，要靠两个 exporter 补上：
 
 只上 kafka_exporter 就能覆盖"消费有没有积压"这类最常用的问题；要看到 Controller 状态和副本健康度，必须再加 JMX Exporter。
 
+**lag（消费积压）是消费组落后生产多少条消息，算法一句话：分区级 `lag = 分区最新位点（LEO） − 该消费组在该分区已提交的 offset`，组级 lag 是组内所有分区 lag 之和**
+
+
 **六个必看指标：**
 
 | 指标 | 含义 | 异常的典型原因 |
@@ -263,7 +260,7 @@ Kafka 自身没有 Prometheus 端点，要靠两个 exporter 补上：
 | 离线分区数 | 分区没有可用 Leader | P0，分区不可读写 |
 | ActiveControllerCount | 当前 Controller 数量 | 必须恒为 1，出现 0 或 2 都是脑裂级 |
 | ISR 收缩速率 | 单位时间掉队次数 | 持续收缩比一次收缩更危险，说明是间歇性超时 |
-| 消费组 lag | 已生产 offset − 已提交 offset | 持续单调上涨 = 消费能力不足 |
+| 消费组 lag | 分区 LEO − 已提交 offset（组级为各分区之和） | 持续单调上涨 = 消费能力不足 |
 | 请求处理线程空闲率 | RequestHandler 线程池余量 | 低于 30% 说明 Broker 快扛不住 |
 
 对应的 PromQL（前两条走 kafka_exporter，其余走 JMX Exporter）：
@@ -318,3 +315,158 @@ kafka_server_kafkarequesthandlerpool_requesthandleravgidlepercent < 0.3
 | Rebalance 风暴 | `max.poll.interval.ms` 太小 | 单批消息处理耗时是否超过该值 |
 
 一句话：**Kafka 的稳定运行不靠"不出故障"，靠"故障发生时能在指标上第一时间看见"——副本不足和离线分区这两个数只要盯着，大半事故都能提前发现。**
+
+### 面板出现负 lag：常见原因与排查
+
+正常情况下，健康消费者的 lag 不应该为负。但 Kafka 的消费组已提交位点与分区日志末端是独立管理的，并不保证两者始终满足 `CommittedOffset ≤ EndOffset`。因此，面板出现负值，通常说明采集口径、消费组位点或分区日志数据出现了不一致，而不是消费者真的“超前消费”。
+
+排查时先区分两种情况：**偶发小幅负值**，优先检查采集时序；**持续或大幅负值**，优先检查位点、分区日志和指标计算口径。
+
+#### Kafka Exporter 采集时序不一致
+
+部分旧版 Kafka Exporter 或自定义 PromQL，可能先获取分区 EndOffset，再获取消费组已提交 offset。两次请求不是原子快照，如果期间消费者提交了新位点，就可能出现 CommittedOffset 大于先前采集的 EndOffset，从而产生短暂的负 lag。
+
+例如：
+
+```text
+T1：Exporter 读取分区 EndOffset = 100
+
+T2：消费者继续消费并提交新位点
+
+T3：Exporter 读取 CommittedOffset = 120
+
+计算结果：Lag = 100 - 120 = -20
+```
+
+这种情况在高吞吐、提交频繁的 Topic 上更容易出现，通常表现为负值幅度较小、一闪而过、下一次刷新恢复，属于采集竞态。
+
+#### Exporter 版本缺陷或 PromQL 口径错配
+
+旧版 Exporter 可能存在 lag 计算、无提交位点分区处理等方面的问题；自行编写 PromQL 时，也可能因为标签匹配或聚合方式不正确，导致计算结果异常。
+
+例如，Exporter 提供以下两个指标：
+
+```text
+kafka_topic_partition_current_offset
+kafka_consumergroup_current_offset
+```
+
+如果直接进行向量相减，而两边的标签不一致，Prometheus 默认无法匹配对应的时间序列，通常会直接产生空结果，而不是自动把不同分区的数据相减。
+
+但如果使用 `on()`、`ignoring()` 等匹配规则主动忽略 `partition`，或者在聚合时提前丢弃分区维度，就可能造成错误匹配、聚合口径错乱，甚至引发多对多匹配问题。
+
+排查时建议：
+
+- 确认 Kafka Exporter 的具体版本。
+- 优先检查 Exporter 内置的 `kafka_consumergroup_lag`。
+- 自己计算 lag 时，确保 topic、partition、consumergroup 等维度正确对应。
+- 多 Kafka 集群环境还需要保留 cluster 等集群标识，避免跨集群匹配。
+
+#### 提交位点越界
+
+消费组的已提交位点与分区日志末端不是原子绑定的。如果业务程序通过 OffsetCommit API 提交了错误位点，或者通过其他管理方式写入了超前位点，就可能出现：
+
+```text
+EndOffset       = 1000
+CommittedOffset = 1200
+
+Lag = 1000 - 1200 = -200
+```
+
+这种情况可能持续存在，直到消费组位点被修正，或者日志末端发生变化。
+
+这里需要区分几种常见操作：
+
+- **业务代码提交错误位点**：例如程序计算错误，将一个超前的位置提交给 Kafka。
+- **手动修改消费组位点**：需要检查是否有外部管理程序或管理 API 写入了不合理的位点。
+- **更换 group.id**：新消费组通常没有历史提交位点，不会直接继承原消费组的位点。
+- **auto.offset.reset**：新消费组在初始化读取位置时，`earliest` 从当前最早可用位点开始，`latest` 从当前末端开始，正常情况下不会产生超前位点。
+- **--to-latest 重置**：通常会将消费组位点设置到当前最新位置，不会正常产生负 lag。
+
+另外，Kafka 官方的 `kafka-consumer-groups --reset-offsets` 工具会对超出可用范围的位点进行边界处理，因此不应直接把正常使用 `--to-offset` 作为越界位点的典型原因。
+
+排查时使用：
+
+```bash
+kafka-consumer-groups.sh \
+  --bootstrap-server localhost:9092 \
+  --describe \
+  --group your-group
+```
+
+重点关注 `CURRENT-OFFSET` 是否大于 `LOG-END-OFFSET`，并核对近期是否有人修改过消费组位点或业务代码是否存在错误提交。
+
+#### 分区数据回退或重建
+
+如果分区原有日志数据丢失，导致当前分区 EndOffset 小于消费组此前已提交的位点，也会产生负 lag。
+
+常见情况包括：
+
+- **Topic 删除后重新创建**：如果新 Topic 使用了相同的名称和分区编号，旧消费组位点可能仍然存在，而新分区的 EndOffset 从较小的位置重新开始。
+- **Broker 数据丢失**：更换磁盘或清空数据目录，如果导致原有有效日志丢失，并且新 Leader 没有完整的旧数据，就可能出现位点回退。
+- **非正常 Leader 选举**：启用不干净的 Leader 选举后，如果新 Leader 的日志落后于旧 Leader，可能导致日志截断，当前 EndOffset 回退。
+
+例如：
+
+```text
+原来：
+
+旧 Leader EndOffset = 1000
+CommittedOffset     = 900
+
+发生非正常选主后：
+
+新 Leader EndOffset = 700
+CommittedOffset     = 900
+
+Lag = 700 - 900 = -200
+```
+
+排查时需要确认近期是否发生过 Topic 重建、Broker 数据目录清理、磁盘故障或非正常 Leader 选举，并使用 `kafka-consumer-groups --describe` 等工具核对当前分区的日志末端。
+
+另外，需要澄清两个常见误解：
+
+- **Retention 清理不会直接导致负 lag**：Retention 主要推进 `LogStartOffset`，清理旧日志段，并不会因为删除旧消息就让 EndOffset 回退。
+- **分区扩容不会影响已有分区的 LEO**：扩容只会增加新的分区，不会让原有分区的 LEO 归零。新分区可能还没有已提交位点，需要单独关注其初始化状态。
+
+#### 排查顺序
+
+建议按照以下顺序进行排查：
+
+1. **确认指标来源**：先看 Grafana 面板使用的是 Exporter 内置的 `kafka_consumergroup_lag`，还是通过两个原始指标自行相减。
+2. **检查原始指标**：对照 `kafka_topic_partition_current_offset`、`kafka_consumergroup_current_offset` 和 `kafka_consumergroup_lag`，确认负值来自哪个环节。
+3. **检查真实消费组位点**：使用 `kafka-consumer-groups --describe`，比较 `CURRENT-OFFSET` 和 `LOG-END-OFFSET`。
+4. **检查 Kafka 历史变更**：排查 Topic 删除重建、日志截断、Broker 数据丢失、异常位点提交和消费组位点修改。
+5. **检查 Exporter 和 PromQL**：核对版本、指标定义、标签匹配关系和聚合规则。
+
+#### 处置与告警原则
+
+**偶发小幅负值**：如果确认是采集时序不一致造成的短暂异常，可以不作为业务故障处理，但应持续观察。
+
+**持续或大幅负值**：不能直接忽略。先使用 `kafka-consumer-groups --describe` 获取当前消费组位点和分区日志末端，再对照 Exporter 原始指标，判断是采集口径问题、位点越界，还是分区日志发生回退。
+
+**告警规则**：建议单独增加一条持续负 lag 告警，避免只依靠积压阈值判断而遗漏异常。
+
+例如，使用 Prometheus 告警规则：
+
+```yaml
+- alert: KafkaConsumerGroupNegativeLag
+  expr: |
+    (kafka_consumergroup_lag < 0)
+    and on (consumergroup, topic, partition)
+    (kafka_consumergroup_current_offset >= 0)
+  for: 2m
+  labels:
+    severity: warning
+  annotations:
+    summary: "Kafka consumer group出现持续负lag"
+    description: "消费组 {{ $labels.consumergroup }} 的Topic {{ $labels.topic }} 分区 {{ $labels.partition }} 出现持续负lag，请检查位点和分区日志末端。"
+```
+
+以上示例假设两个指标具有对应的消费组、Topic 和分区标签；如果实际指标还包含 cluster 标签，应当将其加入 `on()` 匹配条件。
+
+还需要注意，部分 Exporter 会使用 `-1` 表示消费组尚未提交位点。这不是正常意义上的负 lag，因此需要通过 `current_offset >= 0` 等条件排除，具体以实际 Exporter 的指标定义为准。
+
+如果需要对多个分区的 lag 求和，应先逐分区过滤无效位点，并处理负值，再进行聚合，避免某个分区的负值抵消其他分区的正积压。
+
+**核心原则：负 lag 不是消费者真的超前消费，而是当前监控计算出的消费组位点与分区末端出现了不一致。排查时先确认指标采集和计算口径，再检查消费组位点，最后检查分区日志是否发生回退或重建。**

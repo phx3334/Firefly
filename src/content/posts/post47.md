@@ -32,7 +32,7 @@ lang: '中文'
 | **黑盒变更** | 出了问题翻 Jenkins 日志才能还原"上周三谁改了什么"，审计靠人肉 | 变更记录散落在流水线日志里，而不是结构化的提交历史 |
 | **权限过大** | CI 系统持有生产集群的 admin kubeconfig，Jenkins 被打穿 = 生产集群被打穿 | 部署凭证长期驻留在集群外部 |
 
-生产实例——某电商团队大促前排障，一个服务的 Pod 反复重启，排查两小时后发现是三个月前某次"临时调大内存救火"后没有回写仓库，此后每次重新 apply 都把内存改回小值，问题周期性复发。**根因就是 Push 模式下"仓库里的配置"和"集群里的配置"是两份事实**，靠纪律维持一致，而纪律一定会失效。
+典型场景：某次"临时调大内存救火"后没有回写仓库，之后每次重新 apply 都把内存改回小值，问题周期性复发，排查时只看集群和流水线很难还原全貌。**根因就是 Push 模式下"仓库里的配置"和"集群里的配置"是两份事实**，靠纪律维持一致，而纪律一定会失效。
 
 ### GitOps：以Git为唯一事实源的Pull模式
 
@@ -124,7 +124,7 @@ ArgoCD 的本质是一个**控制循环**，与 kubelet 管理 Pod 的逻辑同�
 | **Synced + Degraded** | 配置已按 Git 落地，但服务有问题 | 新版本镜像崩溃循环（镜像本来就是坏的） |
 | OutOfSync + Progressing | 正在同步中 | 正常过渡态 |
 
-**selfHeal 是消灭配置漂移的开关**：开启后任何绕过 Git 的手动修改（`kubectl edit`、`kubectl scale`）都会在下一个调谐周期被拉回 Git 定义的状态。生产实例——上面那个电商团队引入 ArgoCD 并开启 selfHeal 后，"救火改参数不回写"的操作直接失效：手动改完两分钟内被自动改回去，逼着所有人走"改 Git → 提 PR → 自动同步"的唯一路径。**这是 GitOps 最容易被低估的价值：它不靠纪律，靠机制把正确的做法变成唯一的做法。**
+**selfHeal 是消灭配置漂移的开关**：开启后任何绕过 Git 的手动修改（`kubectl edit`、`kubectl scale`）都会在下一个调谐周期被拉回 Git 定义的状态。"救火改参数不回写"这条捷径直接失效，只能走"改 Git → 提 PR → 自动同步"这一条路径。**这是 GitOps 最容易被低估的价值：它不靠纪律，靠机制把正确的做法变成唯一的做法。**
 
 ## 核心资源定义
 
@@ -147,7 +147,7 @@ metadata:
   name: order-service
   namespace: argocd
   finalizers:
-  - resources-finalizer.argocd.argoproj.io   # 删除 Application 时级联删除它所集群资源，例如deployment,service等，当需要直接下线这个业务的时候选择级联（默认不删）
+  - resources-finalizer.argocd.argoproj.io   # 删除 Application 时级联删除它创建的集群资源（Deployment、Service 等）；需要直接下线业务时选级联，不加则默认不删
 spec:
   project: default                            # 所属 AppProject，生产环境必须按团队划分
 
@@ -181,7 +181,7 @@ spec:
 source:
   repoURL: https://charts.example.com        # 甚至可以直接指向 Helm 仓库
   chart: redis
-  targetRevision: 19.6.0                     # Chart 版本，语义同 targetRevision
+  targetRevision: 19.6.0                     # 指向 Helm 仓库时，targetRevision 就是 Chart 版本
   helm:
     releaseName: redis
     valueFiles:
@@ -190,6 +190,8 @@ source:
       replica:
         replicaCount: 3
 ```
+
+values 里的 key 以具体 chart 的 values.yaml 为准（上例是 bitnami/redis 的结构），不同 chart 字段名不一样。
 
 **生产建议：Application 本身也进 Git**（放在独立的 deploy 仓库或同仓库的 argocd/ 目录），而不是在 UI 上点出来——UI 创建的 Application 无法被审计和迁移，违背 GitOps 自己的原则。这就是著名的 **App of Apps 模式**：一个根 Application 指向存放所有子 Application YAML 的目录，"部署一批应用"变成"在根目录加一个 YAML"。
 
@@ -223,7 +225,7 @@ spec:
 
 ### AppProject：给Application划定权限边界
 
-`default` Project 不设任何限制，生产环境等于裸奔。AppProject 从三个维度收紧边界：
+`default` Project 不设任何限制，生产环境等于裸奔。AppProject 从四个维度收紧边界：
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
@@ -238,12 +240,14 @@ spec:
   destinations:                               # ② 只允许部署到这些集群+命名空间
   - server: https://kubernetes.default.svc
     namespace: payment-*
-  clusterResourceWhitelist:                   # ③ 命名空间级资源全放开
-  - group: '*'
-    kind: '*'
-  namespaceResourceBlacklist:                 # 但禁止碰集群级资源和 Node
+  clusterResourceWhitelist:                   # ③ 资源边界：集群级资源默认全禁，只放行白名单里的
   - group: ''
-    kind: Node
+    kind: Namespace
+  namespaceResourceBlacklist:                 # 命名空间级资源默认放开，按需禁掉平台管制的类型
+  - group: ''
+    kind: ResourceQuota
+  - group: ''
+    kind: LimitRange
   roles:                                      # ④ RBAC：团队组绑定角色
   - name: developer
     policies:
@@ -253,7 +257,9 @@ spec:
     - payment-team:developers                 # 对接 SSO 的用户组
 ```
 
-生产实例——某团队按此模型落地后，新团队接入流程收敛为：申请一个 AppProject（限定仓库前缀 + 命名空间前缀）+ 在 SSO 里建用户组，**AppProject 之外的操作全部被 API Server 拒绝**，"误删别的团队的应用""从不可信仓库部署"这类事故从机制上不可能发生。
+**clusterResourceWhitelist 管的是集群级资源，生产中按团队类型分两档放行。** 集群级资源（Namespace、ClusterRole/ClusterRoleBinding、CRD、StorageClass、PV、Node、Webhook 配置等）没有 namespace 归属，放行一个就是全集群生效，所以 ArgoCD 对它是**默认拒绝、白名单显式放行**（列表空着 = 一个都不让建）；命名空间级资源反过来，默认放开，用 `namespaceResourceBlacklist` 按需收窄。生产上：业务团队的项目白名单最多给到 Namespace（甚至不给，namespace 由平台预建），ClusterRole/ClusterRoleBinding/CRD/PV/Node 一律不放；需要 CRD、ClusterRole、Webhook 的组件（ingress-nginx、cert-manager、Prometheus Operator 等）归平台团队单独一个 AppProject，白名单逐条列明所需 kind，再用 `clusterResourceBlacklist` 挡掉高危项（如 `Node`，或按 `name` 挡掉 `kube-*` 的 Namespace）。另外别把 `clusterResourceWhitelist: '*/*'` 理解成"放开命名空间级资源"——那恰恰是把集群级全开了，业务项目拿到它就能建 ClusterRoleBinding 绑 cluster-admin。
+
+按这个模型落地后，新团队接入流程收敛为：申请一个 AppProject（限定仓库前缀 + 命名空间前缀）+ 在 SSO 里建用户组，**AppProject 之外的操作全部被 API Server 拒绝**，"误删别的团队的应用""从不可信仓库部署"这类事故从机制上不可能发生。
 
 ### ApplicationSet：多环境/多集群的批量生成器
 
@@ -385,7 +391,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"   # 数据库先行（默认波为 0）
 ```
 
-生产实例——某团队一个含 Kafka + Schema Registry + 消费者的应用，曾因三者同波并行导致消费者连不上 Schema Registry 起不来、靠 Pod 重试碰运气恢复。拆波后（Kafka wave -1，Registry wave 0，消费者 wave 1），每次同步都是确定性顺序，Pod 重试日志消失。**需要跨资源依赖的部署，显式分波是唯一可靠解，"反正有重试"是赌博。**
+典型场景：一个含 Kafka + Schema Registry + 消费者的应用，三者同波并行时消费者可能先起来、连不上 Schema Registry，只能靠 Pod 反复重试碰运气恢复。拆波后（Kafka wave -1，Registry wave 0，消费者 wave 1），每次同步都是确定性顺序，重试日志也就没了。**需要跨资源依赖的部署，显式分波是唯一可靠解，"反正有重试"是赌博。**
 
 ## 多环境管理策略
 
@@ -393,7 +399,7 @@ metadata:
 
 | 策略 | 做法 | 优点 | 缺点 | 适用 |
 | ---- | ---- | ---- | ---- | ---- |
-| **单分支 + 目录**（推荐） | `overlays/dev|prod`（Kustomize）或 `values-dev|prod.yaml`（Helm） | 同一提交可见所有环境差异，PR 里 Diff 一目了然 | 环境间无隔离，权限粒度粗 | 绝大多数团队 |
+| **单分支 + 目录**（推荐） | `overlays/dev`、`overlays/prod`（Kustomize）或 `values-dev.yaml`、`values-prod.yaml`（Helm） | 同一提交可见所有环境差异，PR 里 Diff 一目了然 | 环境间无隔离，权限粒度粗 | 绝大多数团队 |
 | **多分支** | dev/prod 各一个分支 | 环境天然隔离，可按分支配保护规则 | **跨分支 cherry-pick 是无底洞**，分支漂移后合并成本极高 | 环境间强隔离需求（合规） |
 | **多仓库** | 每环境独立仓库 | 权限、历史完全隔离 | 跨仓库追踪变更链路，工具成本高 | 大组织多团队 |
 
@@ -423,21 +429,21 @@ GitOps 落地后必然遇到的问题：CI 构建出新镜像后，**谁来更�
 | **ArgoCD Image Updater** | 旁路控制器监听 registry 新镜像，自动改写 Application 的镜像参数并提交 Git | 免去 CI 侧改造；策略（latest/语义化版本）可控，但提交记录可读性一般 |
 | **手动 PR** | 机器人开 PR，人审后合入 | 生产环境的最佳实践——发布动作拥有一次人工评审，成本换安全 |
 
-生产实例——某团队 prod 环境采用"CI 构建推送镜像 → 机器人开版本升级 PR → 值班负责人批准合入 → ArgoCD 自动同步"的链路，**发布审批就是那个 PR 的 approve 按钮**，审批记录、变更内容、触发时间天然聚合在一个 PR 里，审计时一个链接说清一切。dev 环境则用 Image Updater 全自动跟最新镜像，零人工介入。同一套 ArgoCD，按环境选择接缝的自动化程度——**这比"全自动"或"全手动"的一刀切更贴近现实**。
+常见做法是分环境选自动化程度：prod 走"CI 构建推送镜像 → 机器人开版本升级 PR → 负责人批准合入 → ArgoCD 自动同步"，**发布审批就是那个 PR 的 approve 按钮**，审批记录、变更内容、触发时间天然聚合在一个 PR 里，审计时一个链接说清一切；dev 环境用 Image Updater 全自动跟最新镜像，零人工介入。同一套 ArgoCD，按环境选择接缝的自动化程度——**这比"全自动"或"全手动"的一刀切更贴近现实**。
 
 ## 生产实践与避坑
 
 ### 可观测：监控与告警
 
-ArgoCD 原生暴露 Prometheus 指标（`:8082/metrics`），三个核心指标撑起 CD 层的可观测：
+ArgoCD 的 application-controller 原生暴露 Prometheus 指标（`:8082/metrics`；server 是 8083、repo-server 是 8084），三条告警撑起 CD 层的可观测：
 
 ```yaml
 # 告警规则示例
 - alert: AppOutOfSync          # OutOfSync 持续 10 分钟：Git 与集群不一致且没被收敛
-  expr: argocd_app_sync_status{sync_status="OutOfSync"} == 1
+  expr: argocd_app_info{sync_status="OutOfSync"} == 1
   for: 10m
 - alert: AppDegraded           # 健康度降级：多半是新版本有问题或资源不足
-  expr: argocd_app_health_status{health_status="Degraded"} == 1
+  expr: argocd_app_info{health_status="Degraded"} == 1
   for: 5m
 - alert: AppSyncFailed         # 同步失败：Hook 失败、清单非法、权限不足都会落到这
   expr: increase(argocd_app_sync_total{phase="Failed"}[10m]) > 0
@@ -447,8 +453,8 @@ ArgoCD 原生暴露 Prometheus 指标（`:8082/metrics`），三个核心指标�
 
 ### 安全：四条底线
 
-- **凭证管理**：Git 仓库里的 Secret 明文是 GitOps 最大反模式。用 **External Secrets**（从 Vault/Nacos 等拉取）或 **Sealed Secrets**（加密后可安全入库）——密码进 Git 的那一刻，Git 的审计历史就变成了密码泄露历史；
-- **SSO + RBAC**：禁用本地 admin 日常使用，对接 OIDC 后用 AppProject roles 按组授权；`admin` 密码只封存在断路器信封里；
+- **凭证管理**：Git 仓库里的 Secret 明文是 GitOps 最大反模式。用 **External Secrets**（从 Vault / 云 KMS 凭据管家拉取，见前面 Secret 管理那篇）或 **Sealed Secrets**（加密后可安全入库）——密码进 Git 的那一刻，Git 的审计历史就变成了密码泄露历史；
+- **SSO + RBAC**：禁用本地 admin 日常使用，对接 OIDC 后用 AppProject roles 按组授权；`admin` 密码只在初始化时用一次，用完删掉 `argocd-initial-admin-secret`；
 - **收敛集群写权限**：目标是"除 ArgoCD 和少数运维平台外，人类账号对生产命名空间只有读权限"——GitOps 的 selfHeal 只能管 ArgoCD 自己的应用，管不住有人直接拿 kubeconfig 改集群，**把修改通道收窄到 Git 是制度问题，ArgoCD 只是让制度可执行**；
 - **私有仓库凭证**：`argocd repo add --username xxx --password <token>` 或声明式 Secret，凭证留在 argocd 命名空间内不外泄。
 
@@ -469,7 +475,8 @@ ArgoCD 原生暴露 Prometheus 指标（`:8082/metrics`），三个核心指标�
 - **finalizer 要想清楚再抄**：`resources-finalizer` 让删 Application 级联删集群资源，方便但危险——误删 Application 就是误删服务。重要应用可以不加，删除动作走两步确认；
 - **轮询周期与 Webhook**：默认 3 分钟轮询意味着提交后最长要等 3 分钟才同步。配 Git Webhook（repo 的 push 事件 → argocd-server）可把延迟降到秒级，生产必配；
 - **Repo Server 是第一个瓶颈**：应用数量上百后优先扩 Repo Server 副本数，其次才是 Controller；
-- **不要在 UI 上手改资源**：开 selfHeal 的应用改了也会被拉回，纯做无用功；UI 的正确用法是看拓扑、看 Diff、看日志，以及手动同步那一个按钮。
+- **不要在 UI 上手改资源**：开 selfHeal 的应用改了也会被拉回，纯做无用功；UI 的正确用法是看拓扑、看 Diff、看日志，以及手动同步那一个按钮；
+- **GitOps 不是所有操作的容器**：它管的是常驻资源的期望状态；一次性数据迁移、强时序的一次性任务交给 Hook 里的 Job 或独立任务，别硬塞进 Application。
 
 ## 结语
 

@@ -743,10 +743,13 @@ nslookup mysql-0.mysql.default.svc.cluster.local
 | 动作       | 在同一个 Pod 里重启那个容器       | 创建一个全新的 Pod（新名字、新 IP）    |
 | Pod 会变吗 | 不变，Pod 还是原来那个            | 变，是另一个 Pod                       |
 #### Pod健康检查
+
+**探针（Probe）是 kubelet 对容器做的主动健康检查。** kubelet 按配置的间隔从节点上发起探测（HTTP 请求、执行命令或建 TCP 连接），根据返回结果判断容器状态，再决定动作：重启容器，或者把它从 Service 后端摘掉。探测由 kubelet 执行，不经过 Service 和 kube-proxy，应用不用额外暴露接口。按用途分三种：livenessProbe（存活探针）、readinessProbe（就绪探针）、startupProbe（启动探针，给慢启动应用用，成功前不执行另外两个）。
+
 健康检查顾名思义就是检查Pod是否健康，怎么来定义健康呢?下述两种情况下服务均无法访问，为不健康状态
 - 1、当程序内部发生了错误已经不能对外提供服务了，但此时主程序仍在运行，这种情况就是不健康的
 - 2、当容器主进程已经启动了，但是服务还没有准备好，这种情况也是不健康的
-这就需要从应用层面来检查，K8S中定义了两种检查机制  
+这就需要从应用层面来检查，最常用的是这两种探针：
 - livenessProbe：存活检查，如果检查失败，将杀死容器，根据Pod的restartPolicy来操作
 - readinessProbe：就绪检查，如果检查失败，Kubernetes会把Pod从Service的后端转发列表里摘掉，也就是让客户流量不打到它。
 具体的检查方式支持三种  

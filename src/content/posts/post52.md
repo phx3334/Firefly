@@ -649,14 +649,6 @@ sfResult, sfErr, _ := v.sfGroup.Do(fmt.Sprintf("video:%d", videoID), func() (int
 
 如果公开视频/封面/头像改成 `publicRead: true`，第 3 步不再签名，第 6 步不再验签，`play_url` 直接是 `https://media.temporary-demo.xyz/micro-bl/video/42.mp4`；链路和证书完全一样，只是少了 query 和过期时间。
 
-**播放协议建议：MP4 换 HLS/DASH**
-
-当前播放器是 ArtPlayer + 单个 MP4 URL（`play_url`），浏览器原生 `<video>` 可能对 MinIO 发一个持续到文件结束的 `Range` 响应：视频 1 小时，这条连接就可能持续 1 小时，而不是“加载几秒就结束”。网关的 `VirtualService` 超时（媒体路由现在是 1800s）、CLB 连接空闲超时、MinIO 读超时、客户端网络抖动，任何一层断开，播放都会中断；而且浏览器是否分片请求并不由页面控制，所以只能把 1800s 当作保守上限，这属于协议形态带来的限制，不是 MinIO 慢。
-
-建议把播放协议换成 HLS 或 DASH：转码时输出 `m3u8`/`mpd` 清单和固定时长（比如 6～10 秒）的切片，播放器用 hls.js/dash.js 按 segment 拉取（ArtPlayer 可以通过 `customType` 接 HLS）。这样每个 HTTP 请求只对应一个短切片，超时按切片算，不再按视频总长算；视频有 1 小时也不会要求一条连接活 1 小时，还能顺带拿到自适应码率、快速起播和 CDN 缓存。
-
-代价是转码产物从“一个 MP4”变成“清单 + 多个切片”，存储和清理逻辑要跟着改，播放器也要换；原来的 MP4 可以保留为源文件或下载格式。上传和转码自己的 1800s 仍然存在，但播放链路不再受单请求时长限制。短期不换协议的话，保持短视频 + 1800s 是合理折中；要支持长视频，HLS/DASH 是更稳的方案。
-
 ## 7. SRE 视角的故障场景
 
 ### 7.1 故障场景下代码的预期行为

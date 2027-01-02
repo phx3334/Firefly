@@ -9,6 +9,7 @@ draft: false
 lang: '中文'
 ---
 
+
 ## 1. CIDR：`0.0.0.0/0` 不是生产配置
 
 当前 `terraform.tfvars`：
@@ -813,6 +814,7 @@ spec:
 - **并行度被 RWO PVC 锁死**：`build-video/interaction/worker/web` 之间没有真实依赖，`backend-ci` 和 `frontend-ci` 也没有依赖，只因为共享 `source` 这块 RWO 卷才被迫串行。改一行前端代码也要等 4 个 Go 镜像（4 个 Go 镜像也是串行）构建完，总时长等于所有阶段之和。
 - **构建阶段重复执行**：四个 Go 镜像分别触发一次 `build-scan-push`，每次都要重新进入 `builder` 阶段、解析构建上下文并导入/导出 registry cache；`server/Dockerfile` 里明明一次 `RUN` 就编译了四个二进制，但拆成四个 TaskRun 后，门禁阶段已经跑过 `go build`/`npm ci`，镜像构建又各跑一遍，前后端依赖安装和编译做了两次。
 - **触发粒度太粗**：任何一次 push 到 main 都全量构建 5 个镜像，没有按变更路径过滤；同分支连续 push 会并发起多个 PipelineRun，重复构建同一提交附近的代码，最后还要靠 `update-gitops` 的 rebase 重试兜底。
+- **所有业务镜像共用一个 `images.tag`**：一次构建把 user/video/interaction/worker/web 五个镜像都打成同一个 commit SHA 并统一回写，5 个 Deployment 一起滚动；无法只发布或只回滚某一个服务，某个组件出问题回滚时会把其他服务一起带回旧 commit；后续想做按路径增量构建，也会因为未构建组件拉不到新 tag 镜像而 `ImagePullBackOff`，必须先把 tag 按组件拆开。
 - **共享缓存 tag 不可靠**：四个 Go 镜像共用 `buildcache-go:main`、前端用 `buildcache-web:main`，这是可变 tag。两个 PipelineRun 并发时会互相覆盖缓存（后写完的覆盖先写完的），缓存命中率不稳定；
 - **镜像拉取依赖公网**：Task step 用的 `golang:1.26`、`node:22-alpine`、`moby/buildkit`、`yq`、`alpine/git` 没有预热到节点或 Harbor，新节点首次跑流水线要先从 Docker Hub 拉一遍；构建里的 `apk`、`npm`、`go mod` 也走公网镜像源。
 - **可观测性缺失**：TaskRun 的耗时、失败率、排队时间没有接入 Prometheus，也没有清理策略，历史 PipelineRun/TaskRun 会一直堆积在 etcd 里。
@@ -1738,39 +1740,7 @@ alertmanager:
 
 生产上的改进策略：
 
-1. **collector 高可用与分层**：
-
-   当前单副本 collector 同时做接收、尾采、指标派生三件事，不能简单加 replicas：`tail_sampling` 要求同一 `trace_id` 的 span 落到同一实例才能做完整决策；`spanmetrics` 的聚合值在实例内存里，多副本各自持有一份部分数据，只抓一个副本会丢数据。按“无状态接收层 + 有状态尾采层 + 独立指标层”拆开：
-
-   ```text
-   业务 OTLP(4317/4318)
-     → Service → 无状态接收层（N 副本，可 HPA）
-         ├─ traces → loadbalancing exporter（routing_key: traceID）→ 尾采层（headless Service，M 副本）
-         │            tail_sampling → batch → Tempo
-         └─ metrics → 独立指标 collector（K 副本）
-                       memory_limiter → batch → prometheus exporter(:8889)
-   ```
-
-   - **无状态接收层**：只做 OTLP 接收、限流、按信号分流，不缓存 trace、不维护聚合状态，可以多副本 + HPA；前面挂普通 Service，业务发到哪个副本都行。
-   - **尾采层按 traceID 路由**：接收层的 `loadbalancing` exporter 用 `routing_key: traceID` 对 trace_id 做哈希，把同一 trace 的 span 固定发到同一个尾采 Pod；尾采层用 headless Service（`clusterIP: None`）让 DNS 返回所有 Pod IP：
-
-     ```yaml
-     exporters:
-       loadbalancing:
-         routing_key: traceID
-         protocol:
-           otlp:
-             timeout: 1s
-             tls:
-               insecure: true
-         resolver:
-           dns:
-             hostname: otel-collector-tail-headless.observability.svc.cluster.local
-     ```
-
-     不按 traceID 路由的话，普通 Service 随机转发会把同一 trace 的 span 打散到多个副本，`tail_sampling` 各自只看到半条链路，决策不完整。
-   - **metrics 管道拆开独立扩容**：traces 受 `decision_wait` 内存限制，metrics 不需要 trace 亲和，只做接收 → 限流 → 批处理 → `:8889` 暴露，可以单独部署成指标 collector，按指标量独立扩副本/HPA。
-   - **Prometheus 用 `PodMonitor` 抓每个 Pod 的 `:8889`**：多副本时每个 Pod 各有一份累计值，要保证每个 Pod 都是独立抓取目标；`PodMonitor` 按标签选中所有指标 collector Pod，避免只抓到其中一个副本导致数据不完整或数值跳动。查询时在 PromQL 里按维度聚合，如 `sum by (service_name, http_route, http_status_code, http_method) (rate(calls_total[5m]))`，直方图用 `histogram_quantile(0.95, sum by (le, http_route) (rate(duration_seconds_bucket[5m])))`；Pod 重启导致的 counter 归零由 `rate()` 处理。
+1. **collector 高可用与分层**：按“无状态接收层（N 副本，可 HPA）+ 有状态尾采层（按 trace_id 哈希路由到 headless Service 后的 M 副本，同一 trace 落到同一实例）+ 独立指标层（K 副本，Prometheus 用 PodMonitor 逐 Pod 抓 `:8889` 再在 PromQL 里聚合）”拆开，三层独立扩缩；具体配置和 PromQL 不再展开。
 2. **Prometheus 自身高可用**：多副本 + 数据放到另外的后端长期存储（比如对象存储），本地只留短期数据
 3. **监控链路自身**：监控系统挂了时业务告警会跟着“变安静”，所以链路本身也要被监控和加固：
    - **断流告警**：保留项目已有的 `MetricsAbsent`（`absent_over_time(calls_total[5m]) == 1`，critical 最高告警等级）；`absent_over_time` 用来判断某个指标在指定时间窗口内是否完全没有样本，指标消失 5 分钟即告警；
@@ -2131,93 +2101,8 @@ Chart values.yaml（默认）
 - **敏感内容走文件挂载**：dockerconfig、webhook config、证书通过 Secret volume 挂载，不写进镜像或 values；
 - **非明文哈希例外**：ArgoCD 管理员密码以 bcrypt 哈希保存，不可逆，不属于明文凭据。
 
-#### 生产级改进：External Secrets
+#### 生产级改进
 
-项目目前的做法是“值不进仓库 + 手工/CI 创建 Secret”。
+项目目前的做法是“值不进仓库 + 手工创建 Secret”，数据量小的时候够用。规模变大后更常见的做法是把密钥原件集中存到外部密钥管理服务（如 Vault 或云厂商的 KMS 凭据管家），集群里用 External Secrets Operator（ESO）按 Git 里的 `ExternalSecret` 声明定时同步成普通 K8s Secret：Git 只留引用路径，轮换在密钥服务里统一改，读取依赖它的权限控制和审计，ESO 只要只读权限。
 
-现在稍微有点规模的公司，主流做法是**外部集中管理密钥 + External Secrets Operator（ESO）同步进集群**：密码原件统一放在 Vault（开源的密钥管理服务，密码、证书、AK 这类敏感值集中存进去，按路径控制谁能读、谁在什么时候读过都有审计；也可以换成云厂商的 KMS 凭据管家，ESO 侧用法基本一样），集群里只跑 ESO，按 Git 里的 `ExternalSecret` 声明定时把值同步成普通 K8s Secret：
-
-- **Vault 是唯一真源**：按 `prod/<应用>/<凭据组>` 组织 KV，改密码、轮换只操作 Vault；Git 里只留指向路径的 `ExternalSecret` 声明，连密文都不入库。etcd 里的 K8s Secret 变成 ESO 同步出来的副本，不再是人工维护对象。
-- **ESO 用 Kubernetes 认证读 Vault**：ESO 拿自己的 ServiceAccount JWT 到 Vault 的 kubernetes auth 换短期 token，Vault role 绑定“哪个命名空间的哪个 SA 才能读哪个 path”，集群里不放 Vault token 或静态 AK，读取权限只到指定路径：
-
-```sh
-# Vault 侧：只允许 ESO 的 SA 读 prod/micro-bl 下的键
-vault policy write eso-micro-bl - <<EOF
-path "kv/data/prod/micro-bl/*" { capabilities = ["read"] }
-EOF
-vault write auth/kubernetes/role/eso-micro-bl \
-  bound_service_account_names=external-secrets \
-  bound_service_account_namespaces=external-secrets \
-  policies=eso-micro-bl
-```
-
-```yaml
-apiVersion: external-secrets.io/v1beta1
-kind: ClusterSecretStore
-metadata:
-  name: vault-prod
-spec:
-  provider:
-    vault:
-      server: https://vault.internal:8200
-      path: kv
-      version: v2
-      auth:
-        kubernetes:
-          mountPath: kubernetes
-          role: eso-micro-bl
-          serviceAccountRef:
-            name: external-secrets
-            namespace: external-secrets
-```
-
-- **ExternalSecret 声明“要哪个 path、同步成哪个 Secret”**：
-
-```yaml
-apiVersion: external-secrets.io/v1beta1
-kind: ExternalSecret
-metadata:
-  name: micro-bl-credentials
-  namespace: micro-bl
-spec:
-  refreshInterval: 1h
-  secretStoreRef:
-    name: vault-prod
-    kind: ClusterSecretStore
-  target:
-    name: micro-bl-credentials
-  dataFrom:
-    - extract:
-        key: prod/micro-bl/credentials
-```
-
-Vault 里这 6 个键保持和现有键名一致（`APP_JWT_ACCESS_TOKEN_SECRET`、`APP_DATABASE_PASSWORD` 等），`extract` 会把整组键原样展开成 Secret 的 data，业务 chart 的 `existingSecret: micro-bl-credentials` 和 `envFrom.secretRef` 完全不用改。键名不一致的（`tempo-s3` 的 `accessKey`/`secretKey`、`grafana-admin` 的 `adminPassword`）用 `data` 逐项 `remoteRef.property` 映射。MinIO 同组凭据在三个命名空间各一份的场景，改成三个 namespace 各写一个 `ExternalSecret` 指向同一个 Vault path，由 ESO 各自同步，不再靠人手保证一致。
-
-- **轮换与生效**：改 Vault 后，ESO 在下一个 `refreshInterval` 更新 K8s Secret，但 `envFrom` 注入的环境变量不会让 Pod 自己重启。项目 Deployment 的 `checksum/secret` 算的是 chart 内 `secret.yaml` 的渲染结果，prod 走 `existingSecret` 时该模板渲染为空，hash 不会随外部 Secret 变化，所以生产上要配合 Reloader（监听 Secret 变更自动触发滚动重启）；数据库密码这类消费方和提供方都要改的，走“新旧密码并存过渡”的轮换顺序，避免 ESO 更新 Pod 重启的窗口里连不上。
-- **审计与权限**：Vault 开 audit log，能查谁在什么时候读了哪个 path；写权限只给密钥管理员，ESO 只有读权限。
-- **引导顺序**：ESO 读 Vault 依赖 SA JWT，要先装 Vault、配好 kubernetes auth 和 role、再装 ESO，最后 apply `ExternalSecret`；在这之前仍可用 `kubectl create secret` 作为 bootstrap 兜底，业务 chart 的引用方式不变。
-
-## 14. 压测和混沌工程
-
-### 14.1 压测（k6）
-
-压测脚本和 Job 在 `chaos/loadtest/`：`k6-read.js` 支持 smoke / ramp / extreme / spike / breakpoint / limit / background 场景，`k6-write.js` 测点赞写，`k6-job.yaml`、`k6-extreme-job.yaml`、`k6-background-job.yaml` 是在集群内跑的 Job。测试从集群内直打 `istio-ingress.istio-system`（Host 头 `120.55.117.70`），不走公网 SLB/Cloudflare；用 `VIDEO_ID_POOL=1-201` 随机视频 ID 打散 Kafka 分区。
-
-| 轮次 | 场景 | 结果 | 发现/处理 |
-|---|---|---|---|
-| 第一次 | ramp 10→150 rps，7m30s | 30,447 请求，失败 14.83%，p95 923ms | 服务间 gRPC 全 500：端口名写成 `user-rpc`/`video-rpc`，Istio 没识别出这是 gRPC，按普通 HTTP/1.1 转发，导致 gRPC 的 HTTP/2 连接被 Envoy 重置；把端口名改成 `grpc-<svc>` 后恢复 |
-| 第二次（修复后） | 同上 | 30,446 请求，**0 失败**，checks 100%，avg 155ms / med 3.47ms / p95 928ms | `/api/v1/video/detail` 约 1s：Tempo 显示根 span 1s 但子 span 都在 5ms 内，定位到 `kafka.Writer{Async:false}` 未设 `BatchTimeout`，kafka-go 默认等 1s 才 flush；改成 10ms 后详情延迟回落 |
-| 第三次 breakpoint | 100→3000 rps，13m | 1,262,999 请求，5 失败（99.99%），avg 15ms / med 8.68ms / p95 48ms / max 275ms | 用户侧无拐点；内部 video/user HPA 已到 6/6、MySQL 连接 124/151 |
-| 第四次 limit | 2000→8000 rps，约 6m | 1,644,146 请求，**60.15% 失败**，p95 2.19s，max 60s，k6 dropped 125,853 | 主因是快速扩容时 MySQL 连接被拒（6 万+ `connect: operation not permitted`），Cilium 身份/网络策略在新 Pod 大批创建时尚未收敛；次因 k6 生成器 6000+ 档到顶。结论：当前配置实用上限约 **3000～4000 rps** |
-
-压测还暴露了网关重试放大：VirtualService `retries.attempts=2` 在饱和时把一次超时变成 3 次请求（同一条 trace 出现 3 个 `GET /api/v1/video/list` span），延迟和 DB 压力被放大；生产应限制重试次数并配合重试预算/熔断/入口限流。
-
-### 14.2 混沌工程（Chaos Mesh）
-
-Chaos Mesh 已安装（控制面 Pod 排除 master），实验清单在 `chaos/experiments/`，用 `k6-background-job` 以 80 rps 跑 30 分钟背景流量，逐个注入故障观察指标与恢复：
-
-| 实验 | 注入方式 | 结果 | 结论 |
-|---|---|---|---|
-| video CPU stress | StressChaos 对 video 单 Pod 打 90% CPU，5m | 单 Pod CPU 1812m（Pod cgroup 内 throttling），KEDA 触发扩容；因 maxReplicas 仍是 12，实际扩到 12 而非预期 6 | KEDA CPU 扩缩容生效；实验前要把 `maxReplicas` 复位到 6 |
-| video→MySQL 延迟 | NetworkChaos 对 video→MySQL 双向 200ms 延迟，3m | video P99 4.9s、5xx 46.5%；`context deadline exceeded` 13,944 条；MySQL 连接峰值 94/151，不是连接耗尽 | 多条串行 DB 查询把延迟放大，超过请求 deadline，“只慢不坏”变成大量 5xx，说明应用超时预算不足 |
-| worker-counters pod-failure | PodChaos 让 worker-counters 全部不可用 2m | Kafka lag 0→1277（6 分区各约 200），KEDA 补起新 worker Pod 继续消费；读接口正常 | 异步解耦成立；pod-failure 只影响注入时已有 Pod，HPA 新建 Pod 不受影响；80 rps 下 lag 信号偏小，需 150 rps 或更久注入 |
+业务 chart 的 `existingSecret` 和 `envFrom.secretRef` 引用方式不用改。需要注意的是 K8s Secret 更新后 Pod 不会自动重启，`envFrom` 注入的场景还要配合 Reloader 之类的组件触发滚动；同时 Vault/ESO 的安装和权限配置也会增加集群引导阶段的复杂度。

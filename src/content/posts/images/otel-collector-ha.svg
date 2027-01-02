@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="790" viewBox="0 0 1200 790">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
+    </marker>
+    <style>
+      .title { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 13px; fill: #475569; }
+      .box-title { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .line { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 12.5px; fill: #334155; }
+      .label { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 12px; fill: #b45309; }
+      .footer { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 12.5px; fill: #475569; }
+    </style>
+  </defs>
+  <rect width="1200" height="790" fill="#f8fafc"/>
+  <text x="600" y="34" text-anchor="middle" class="title">OTel Collector 生产高可用：无状态接收 + 尾采 + 指标分层</text>
+  <text x="600" y="58" text-anchor="middle" class="subtitle">同一 trace 按 traceID 哈希固定路由到尾采实例；指标逐 Pod 抓取后在 PromQL 聚合</text>
+
+  <!-- 业务 Pod -->
+  <rect x="400" y="80" width="400" height="58" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="600" y="103" text-anchor="middle" class="box-title">业务 Pod（user / video / interaction / worker）</text>
+  <text x="600" y="124" text-anchor="middle" class="line">OTLP gRPC :4317 / :4318 推送 traces + metrics</text>
+  <line x1="600" y1="138" x2="600" y2="170" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="612" y="157" class="label">OTLP</text>
+
+  <!-- 接收层 -->
+  <rect x="250" y="172" width="700" height="94" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+  <text x="270" y="200" class="box-title">接收层：Deployment N 副本（无状态，可 HPA）</text>
+  <text x="270" y="223" class="line">Service: otel-collector-receiver（普通 ClusterIP，任意副本都能接）</text>
+  <text x="270" y="245" class="line">otlp receiver → memory_limiter → batch → 分流（不保存 trace 状态、不做采样）</text>
+
+  <!-- 接收层到指标层 -->
+  <line x1="310" y1="266" x2="310" y2="336" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="320" y="296" class="label">traces 副本（仅业务 span）+ metrics</text>
+  <text x="320" y="314" class="label">→ 指标层（派生 RED）</text>
+
+  <!-- 接收层到尾采层 -->
+  <line x1="890" y1="266" x2="890" y2="336" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="880" y="296" text-anchor="end" class="label">loadbalancing exporter</text>
+  <text x="880" y="314" text-anchor="end" class="label">routing_key: traceID（按哈希选 Pod）</text>
+
+  <!-- 指标层 -->
+  <rect x="60" y="338" width="500" height="150" rx="12" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="80" y="364" class="box-title">指标层：Deployment K 副本（可独立 HPA）</text>
+  <text x="80" y="387" class="line">Service: otel-collector-metrics</text>
+  <text x="80" y="406" class="line">otlp receiver → memory_limiter → batch</text>
+  <text x="80" y="425" class="line">spanmetrics connector：业务 metrics + 全部业务 span 派生 RED</text>
+  <text x="80" y="444" class="line">prometheus exporter :8889（每个 Pod 各持一部分累计值）</text>
+  <text x="80" y="463" class="line">无 trace 亲和，只按 span/metrics 写入量扩副本</text>
+
+  <!-- 尾采层 -->
+  <rect x="640" y="338" width="520" height="150" rx="12" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="660" y="364" class="box-title">尾采层：Deployment M 副本（headless Service）</text>
+  <text x="660" y="387" class="line">Service: otel-collector-tail-headless（clusterIP: None）</text>
+  <text x="660" y="406" class="line">otlp receiver → memory_limiter → tail_sampling → batch</text>
+  <text x="660" y="425" class="line">errors 100% / business-failure / slow &gt; 2s / healthy 10%</text>
+  <text x="660" y="444" class="line">同一 trace 的 span 按 traceID 哈希固定进入同一个 Pod</text>
+  <text x="660" y="463" class="line">decision_wait 10s：看到完整链路后再导出到 Tempo</text>
+
+  <!-- 指标层到 Prometheus -->
+  <line x1="310" y1="488" x2="310" y2="556" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="320" y="516" class="label">PodMonitor 按标签选中每个指标 Pod</text>
+  <text x="320" y="534" class="label">逐个抓取 :8889（不能只抓 Service 后端的一个）</text>
+
+  <!-- 尾采层到 Tempo -->
+  <line x1="890" y1="488" x2="890" y2="556" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="900" y="526" class="label">仅导出尾采保留的 trace</text>
+
+  <!-- Prometheus -->
+  <rect x="60" y="558" width="500" height="96" rx="12" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5"/>
+  <text x="80" y="584" class="box-title">Prometheus（多副本 + 远程长期存储）</text>
+  <text x="80" y="607" class="line">PodMonitor 抓取所有指标 Pod 的 :8889</text>
+  <text x="80" y="626" class="line">跨 Pod 聚合：sum by (service_name, http_route, status) (rate(...[5m]))</text>
+  <text x="80" y="645" class="line">直方图：histogram_quantile(0.95, sum by (le, route) (rate(..._bucket[5m])))</text>
+
+  <!-- Tempo -->
+  <rect x="640" y="558" width="520" height="96" rx="12" fill="#f0f9ff" stroke="#0ea5e9" stroke-width="1.5"/>
+  <text x="660" y="584" class="box-title">Tempo</text>
+  <text x="660" y="607" class="line">ingester 写本地 WAL → flush block → 对象存储 MinIO</text>
+  <text x="660" y="626" class="line">本地 PVC 只放 WAL，trace block 持久化在 S3</text>
+  <text x="660" y="645" class="line">spanmetrics exemplar 带 trace_id，可从指标点跳转</text>
+
+  <!-- Grafana -->
+  <line x1="310" y1="654" x2="430" y2="680" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="890" y1="654" x2="770" y2="680" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="330" y="682" width="540" height="56" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/>
+  <text x="600" y="704" text-anchor="middle" class="box-title">Grafana：指标看板 / Tempo 链路 / exemplar 跳转</text>
+  <text x="600" y="725" text-anchor="middle" class="line">监控链路自身：MetricsAbsent、up == 0、collector 队列与拒绝指标</text>
+
+  <text x="600" y="768" text-anchor="middle" class="footer">伸缩原则：接收层按入口流量扩 N；尾采层按内存/decision_wait 扩 M；指标层按 span 与 metrics 写入量扩 K</text>
+</svg>
